@@ -529,18 +529,19 @@ def build_step_command(
                 "Le CLI `claude` est introuvable dans le PATH. "
                 "Vérifie ton installation Claude Code ou force Gemini 4 Neon."
             )
+        claude_effort = effort if effort in ("low", "medium", "high", "max") else "medium"
         raw_args = [
             "-p",
             safe_prompt,
             "--model",
             "opus",
             "--effort",
-            effort or "medium",
+            claude_effort,
             "--allowedTools",
             CLAUDE_ALLOWED_TOOLS,
         ]
         display = (
-            f'claude -p "<prompt>" --model opus --effort {effort or "medium"} '
+            f'claude -p "<prompt>" --model opus --effort {claude_effort} '
             f'--allowedTools "{CLAUDE_ALLOWED_TOOLS}"'
         )
         return build_popen_args(claude_exe, raw_args), display
@@ -558,13 +559,13 @@ def build_step_command(
         "--print-timeout",
         f"{STEP_TIMEOUT_SEC}s",
     ]
-    if effort:
+    if effort and effort in ("none", "low", "medium", "high", "xhigh", "max"):
         raw_args.extend(["--effort", effort])
     if stream_json:
         raw_args.extend(["--output-format", "stream-json"])
     raw_args.extend(["-p", safe_prompt])
 
-    eff_part = f" --effort {effort}" if effort else ""
+    eff_part = f" --effort {effort}" if (effort and effort != "auto") else ""
     display = f'agy --model {agy_model}{eff_part} --mode=accept-edits -p "<prompt>"'
     return build_popen_args(agy_exe, raw_args), display
 
@@ -1012,8 +1013,9 @@ class Orchestrator:
         user_message: str,
         cwd: str,
         history: list[dict[str, Any]],
-        routing_mode: str = "auto",
+        routing_mode: str = "auto_fast",
         auto_escalate: bool = True,
+        effort: str = "auto",
         attachments: Optional[list[dict[str, Any]]] = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield structured SSE events for a complete orchestrated turn."""
@@ -1046,6 +1048,7 @@ class Orchestrator:
                 history=history,
                 routing_mode=routing_mode,
                 auto_escalate=auto_escalate,
+                effort=effort,
             ):
                 yield event
 
@@ -1059,6 +1062,7 @@ class Orchestrator:
         history: list[dict[str, Any]],
         routing_mode: str,
         auto_escalate: bool,
+        effort: str = "auto",
     ) -> AsyncGenerator[dict[str, Any], None]:
         agy_exe = resolve_cli_executable("agy")
         claude_exe = resolve_cli_executable("claude")
@@ -1170,9 +1174,14 @@ class Orchestrator:
                         f"Consigne pour cette étape ({step['title']}) :\n{step['prompt']}"
                     )
 
+                step_effort = None if effort == "auto" else effort
                 try:
                     cmd, display_cmd = build_step_command(
-                        model_id, effective_prompt, agy_exe, claude_exe
+                        model_id,
+                        effective_prompt,
+                        agy_exe,
+                        claude_exe,
+                        effort=step_effort,
                     )
                 except RuntimeError as exc:
                     step["status"] = "failed"

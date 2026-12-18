@@ -186,6 +186,13 @@
                   <option value="strict_opus">Strict : Claude Opus 5.5</option>
                 </optgroup>
               </select>
+              <select id="effortSelect" class="pill-select" title="Niveau de réflexion (effort)">
+                <option value="auto" selected>Effort : Auto</option>
+                <option value="low">Effort : Low (rapide)</option>
+                <option value="medium">Effort : Medium</option>
+                <option value="high">Effort : High (poussé)</option>
+                <option value="max">Effort : Max</option>
+              </select>
               <label class="pill-toggle" id="escalateToggleWrap" title="Escalader automatiquement vers Claude Opus si une étape Neon échoue (modes Auto uniquement)">
                 <input type="checkbox" id="autoEscalateToggle" checked />
                 <span id="escalateToggleLabel">Auto-escalade Opus</span>

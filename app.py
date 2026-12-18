@@ -314,6 +314,10 @@ class ChatStreamRequest(BaseModel):
         default="auto_fast",
         pattern="^(auto|auto_fast|auto_neon|neon|hydrogen|opus|strict_neon|strict_hydrogen|strict_opus)$",
     )
+    effort: str = Field(
+        default="auto",
+        pattern="^(auto|low|medium|high|max)$",
+    )
     auto_escalate: bool = True
     attachments: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -604,6 +608,7 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
                 history=history_snapshot,
                 routing_mode=payload.routing_mode,
                 auto_escalate=payload.auto_escalate,
+                effort=payload.effort,
                 attachments=verified_attachments,
             ):
                 if event.get("type") == "done":

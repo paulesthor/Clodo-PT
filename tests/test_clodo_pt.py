@@ -82,14 +82,20 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("gemini-4-hydrogen", hydro_cmd)
 
         opus_cmd, _ = o.build_step_command(
-            "claude-opus-5.5", "solve algo", r"C:\bin\agy.exe", r"C:\bin\claude.exe"
+            "claude-opus-5.5", "solve algo", r"C:\bin\agy.exe", r"C:\bin\claude.exe", effort="high"
         )
         self.assertIn("--model", opus_cmd)
         self.assertIn("opus", opus_cmd)
         self.assertIn("--effort", opus_cmd)
-        self.assertIn("medium", opus_cmd)
+        self.assertIn("high", opus_cmd)
         self.assertIn("--allowedTools", opus_cmd)
         self.assertIn("Read,Edit,Write,Bash", opus_cmd)
+
+        neon_low, _ = o.build_step_command(
+            "gemini-4-neon", "quick edit", r"C:\bin\agy.exe", r"C:\bin\claude.exe", effort="low"
+        )
+        self.assertIn("--effort", neon_low)
+        self.assertIn("low", neon_low)
 
     def test_parse_agy_stream_json_events(self) -> None:
         delta = o.parse_agy_stream_line(

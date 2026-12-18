@@ -62,6 +62,7 @@
     btnAttachFile: document.getElementById("btnAttachFile"),
     promptInput: document.getElementById("promptInput"),
     routingModeSelect: document.getElementById("routingModeSelect"),
+    effortSelect: document.getElementById("effortSelect"),
     autoEscalateToggle: document.getElementById("autoEscalateToggle"),
     escalateToggleWrap: document.getElementById("escalateToggleWrap"),
     escalateToggleLabel: document.getElementById("escalateToggleLabel"),
@@ -661,6 +662,7 @@
           message: effectiveMsg,
           cwd: state.cwd,
           routing_mode: els.routingModeSelect.value,
+          effort: els.effortSelect.value,
           auto_escalate: els.autoEscalateToggle.checked,
           attachments: attachmentsToSend,
         }),
@@ -976,6 +978,10 @@
     if (savedMode && VALID_MODES.includes(savedMode)) {
       els.routingModeSelect.value = savedMode;
     }
+    const savedEffort = localStorage.getItem("clodo_effort");
+    if (savedEffort && ["auto", "low", "medium", "high", "max"].includes(savedEffort)) {
+      els.effortSelect.value = savedEffort;
+    }
     const savedEsc = localStorage.getItem("clodo_auto_escalate");
     if (savedEsc !== null) {
       els.autoEscalateToggle.checked = savedEsc === "true";
@@ -991,6 +997,9 @@
   els.routingModeSelect.addEventListener("change", () => {
     syncRoutingModeUi();
     try { localStorage.setItem("clodo_routing_mode", els.routingModeSelect.value); } catch {}
+  });
+  els.effortSelect.addEventListener("change", () => {
+    try { localStorage.setItem("clodo_effort", els.effortSelect.value); } catch {}
   });
   els.autoEscalateToggle.addEventListener("change", () => {
     try { localStorage.setItem("clodo_auto_escalate", String(els.autoEscalateToggle.checked)); } catch {}
