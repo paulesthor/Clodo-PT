@@ -43,6 +43,10 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 orchestrator = Orchestrator()
 
+# 30-second cache for CLI & Tailscale inspection (avoids spawning binaries on every click)
+_STATUS_CACHE_TTL = 30.0
+_status_cache: dict[str, Any] = {"ts": 0.0, "clis": None, "tailscale": None}
+
 
 # ---------------------------------------------------------------------------
 # Lightweight SQLite Conversation Store (zero external DB footprint)
@@ -306,19 +310,25 @@ async def health() -> dict[str, Any]:
 
 
 @app.get("/api/status")
-async def api_status(cwd: Optional[str] = Query(default=None)) -> dict[str, Any]:
+async def api_status(
+    cwd: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
     target_cwd = cwd or str(BASE_DIR)
-    # Run sequentially to keep peak RAM low on 1 GB e2-micro VMs
-    agy_status = await asyncio.to_thread(inspect_cli, "agy")
-    claude_status = await asyncio.to_thread(inspect_cli, "claude")
+    now = time.monotonic()
+    if refresh or _status_cache["clis"] is None or (now - _status_cache["ts"]) > _STATUS_CACHE_TTL:
+        # Run sequentially to keep peak RAM low on 1 GB e2-micro VMs
+        agy_status = await asyncio.to_thread(inspect_cli, "agy")
+        claude_status = await asyncio.to_thread(inspect_cli, "claude")
+        tailscale_info = await asyncio.to_thread(get_tailscale_info)
+        _status_cache["clis"] = {"agy": agy_status, "claude": claude_status}
+        _status_cache["tailscale"] = tailscale_info
+        _status_cache["ts"] = now
+
     git_info = await asyncio.to_thread(get_git_info, target_cwd)
-    tailscale_info = await asyncio.to_thread(get_tailscale_info)
     return {
-        "clis": {
-            "agy": agy_status,
-            "claude": claude_status,
-        },
-        "tailscale": tailscale_info,
+        "clis": _status_cache["clis"],
+        "tailscale": _status_cache["tailscale"],
         "models": MODEL_PROFILES,
         "default_cwd": str(BASE_DIR),
         "git": git_info,
@@ -478,25 +488,29 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
         }
         yield f"data: {json.dumps(init_event, ensure_ascii=False)}\n\n"
 
-        async for event in orchestrator.stream_orchestration(
-            run_id=run_id,
-            user_message=payload.message,
-            cwd=resolved_cwd,
-            history=history_snapshot,
-            routing_mode=payload.routing_mode,
-            auto_escalate=payload.auto_escalate,
-        ):
-            if event.get("type") == "done":
-                assistant_msg = {
-                    "id": uuid.uuid4().hex[:10],
-                    "role": "assistant",
-                    "content": event.get("content", ""),
-                    "plan": event.get("plan"),
-                    "models_used": event.get("models_used", []),
-                    "timestamp": time.time(),
-                }
-                await store.append_message(conv_id, assistant_msg)
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        try:
+            async for event in orchestrator.stream_orchestration(
+                run_id=run_id,
+                user_message=payload.message,
+                cwd=resolved_cwd,
+                history=history_snapshot,
+                routing_mode=payload.routing_mode,
+                auto_escalate=payload.auto_escalate,
+            ):
+                if event.get("type") == "done":
+                    assistant_msg = {
+                        "id": uuid.uuid4().hex[:10],
+                        "role": "assistant",
+                        "content": event.get("content", ""),
+                        "plan": event.get("plan"),
+                        "models_used": event.get("models_used", []),
+                        "timestamp": time.time(),
+                    }
+                    await store.append_message(conv_id, assistant_msg)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except asyncio.CancelledError:
+            orchestrator.cancel_run(run_id)
+            raise
 
     return StreamingResponse(
         event_generator(),

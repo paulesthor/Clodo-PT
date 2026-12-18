@@ -19,6 +19,9 @@
     browseCurrent: "",
     browseParent: "",
     previewMobile: false,
+    previewLoaded: false,
+    timerInterval: null,
+    runStartTs: 0,
   };
 
   const els = {
@@ -212,9 +215,10 @@
     }
   }
 
-  async function refreshStatus() {
+  async function refreshStatus(forceRefresh = false) {
     try {
-      const res = await fetch(`/api/status?cwd=${encodeURIComponent(state.cwd)}`);
+      const qs = `cwd=${encodeURIComponent(state.cwd)}${forceRefresh ? "&refresh=1" : ""}`;
+      const res = await fetch(`/api/status?${qs}`);
       if (!res.ok) return;
       const data = await res.json();
 
@@ -477,7 +481,20 @@
     state.streaming = isStreaming;
     els.btnSend.disabled = isStreaming;
     els.btnStop.disabled = !isStreaming;
-    els.chatSubtitle.textContent = isStreaming ? "Running CLI…" : "Active session";
+    if (state.timerInterval) {
+      clearInterval(state.timerInterval);
+      state.timerInterval = null;
+    }
+    if (isStreaming) {
+      state.runStartTs = performance.now();
+      els.chatSubtitle.textContent = "Running CLI… (0.0s)";
+      state.timerInterval = setInterval(() => {
+        const elapsed = ((performance.now() - state.runStartTs) / 1000).toFixed(1);
+        els.chatSubtitle.textContent = `Running CLI… (${elapsed}s)`;
+      }, 200);
+    } else {
+      els.chatSubtitle.textContent = "Active session";
+    }
   }
 
   async function sendMessage() {
@@ -626,7 +643,12 @@
               const lastModel =
                 (evt.models_used && evt.models_used[evt.models_used.length - 1]) || "gemini-4-neon";
               setLiveHeader(lastModel, "");
-              if (evt.git) updateProjectHeader(state.cwd, evt.git);
+              if (evt.git) {
+                updateProjectHeader(state.cwd, evt.git);
+                if (state.previewLoaded && evt.git.dirty) {
+                  reloadPreviewIframe();
+                }
+              }
               loadConversationsList();
               scrollToBottom();
               break;
@@ -674,7 +696,15 @@
     els.previewPlaceholder.classList.add("hidden");
     els.previewIframe.classList.remove("hidden");
     els.previewIframe.src = url;
+    state.previewLoaded = true;
     els.previewStatusText.textContent = "Live reload active";
+    try { localStorage.setItem("clodo_preview_url", url); } catch {}
+  }
+
+  function reloadPreviewIframe() {
+    if (!state.previewLoaded || !els.previewIframe.src) return;
+    const current = els.previewIframe.src;
+    els.previewIframe.src = current;
   }
 
   // -------------------------------------------------------------------------
@@ -762,7 +792,41 @@
   els.btnSend.addEventListener("click", sendMessage);
   els.btnStop.addEventListener("click", stopCurrentRun);
   els.btnNewChat.addEventListener("click", startNewConversation);
-  els.btnRefreshStatus.addEventListener("click", refreshStatus);
+  els.btnRefreshStatus.addEventListener("click", () => refreshStatus(true));
+
+  // Persist user preferences in localStorage
+  try {
+    const savedMode = localStorage.getItem("clodo_routing_mode");
+    if (savedMode && ["auto", "neon", "opus", "hydrogen"].includes(savedMode)) {
+      els.routingModeSelect.value = savedMode;
+    }
+    const savedEsc = localStorage.getItem("clodo_auto_escalate");
+    if (savedEsc !== null) {
+      els.autoEscalateToggle.checked = savedEsc === "true";
+    }
+    const savedPreview = localStorage.getItem("clodo_preview_url");
+    if (savedPreview) {
+      els.previewUrlInput.value = savedPreview;
+      els.previewExtLink.href = savedPreview;
+    }
+  } catch {}
+
+  els.routingModeSelect.addEventListener("change", () => {
+    try { localStorage.setItem("clodo_routing_mode", els.routingModeSelect.value); } catch {}
+  });
+  els.autoEscalateToggle.addEventListener("change", () => {
+    try { localStorage.setItem("clodo_auto_escalate", String(els.autoEscalateToggle.checked)); } catch {}
+  });
+
+  // Escape closes modals and mobile drawers
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      els.browseModal.classList.add("hidden");
+      els.diffModal.classList.add("hidden");
+      els.sidebar.classList.remove("open");
+      els.previewPane.classList.remove("open");
+    }
+  });
 
   els.btnOpenProject.addEventListener("click", () => openBrowseModal(state.cwd));
   els.btnApplyCwd.addEventListener("click", () => applyCwd(els.cwdInput.value));

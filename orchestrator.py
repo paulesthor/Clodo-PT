@@ -3,6 +3,16 @@
 Orchestrates already-authenticated local CLIs (`agy` and `claude`) inside the
 same project working directory (`cwd`) using strict argument lists
 (`subprocess.Popen(..., shell=False)`).
+
+Key reliability features:
+- Strict global sequential lock (`_execution_lock`) so `agy` and `claude` never
+  run concurrently (critical on 1 GB RAM VMs and avoids conflicting edits).
+- Fast JSON planning via `agy --model gemini-4-neon --effort low`.
+- Real-time token streaming via `agy --output-format stream-json`.
+- Automatic fallback from Claude Opus 5.5 -> Gemini 4 Neon (`--effort high`)
+  when Claude hits its 5-hour quota limit.
+- Subprocess watchdog timeout & clean termination on cancel/disconnect.
+- Windows command-line length safety & `.cmd`/`.bat` shim handling.
 """
 
 from __future__ import annotations
@@ -100,12 +110,33 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
 }
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+QUOTA_ERROR_RE = re.compile(
+    r"(5-hour limit|rate limit|quota exceeded|usage limit|too many requests|resets \d{1,2}:\d{2})",
+    re.IGNORECASE,
+)
 
 CLAUDE_ALLOWED_TOOLS = "Read,Edit,Write,Bash"
+MAX_CMD_PROMPT_CHARS = 6500
+PLAN_TIMEOUT_SEC = 120
+STEP_TIMEOUT_SEC = 300
+MAX_GIT_DIFF_BYTES = 200_000
 
 
 def strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
+
+
+def is_quota_error(text: str) -> bool:
+    return bool(QUOTA_ERROR_RE.search(text or ""))
+
+
+def clamp_prompt(prompt: str, max_chars: int = MAX_CMD_PROMPT_CHARS) -> str:
+    """Prevent Windows CreateProcess WinError 206 on very long command lines."""
+    if len(prompt) <= max_chars:
+        return prompt
+    head = prompt[: max_chars - 300]
+    tail = prompt[-240:]
+    return f"{head}\n\n[… contexte tronqué pour limite ligne de commande …]\n\n{tail}"
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +176,6 @@ def resolve_cli_executable(cli_name: str) -> Optional[str]:
             if candidate.is_file():
                 return str(candidate)
     else:
-        # Under Linux systemd, PATH is minimal; also check common user install bins
         home = Path.home()
         linux_dirs = [
             home / ".local" / "bin",
@@ -163,12 +193,7 @@ def resolve_cli_executable(cli_name: str) -> Optional[str]:
 
 
 def build_popen_args(executable: str, args: list[str]) -> list[str]:
-    """Build a strict argument list for subprocess.Popen(..., shell=False).
-
-    On Windows, CreateProcess cannot execute .cmd/.bat shims directly without
-    passing them to cmd.exe /d /c as an explicit argument list (still with
-    shell=False, avoiding shell string interpolation).
-    """
+    """Build a strict argument list for subprocess.Popen(..., shell=False)."""
     if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
         return [comspec, "/d", "/c", executable, *args]
@@ -219,7 +244,7 @@ def inspect_cli(cli_name: str) -> dict[str, Any]:
         raw = (proc.stdout or proc.stderr or "").strip()
         if raw:
             version = strip_ansi(raw.splitlines()[0].strip())
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover
         return {
             "name": cli_name,
             "installed": True,
@@ -309,7 +334,7 @@ def get_git_info(cwd: str) -> dict[str, Any]:
 
 
 def get_git_diff(cwd: str) -> dict[str, Any]:
-    """Return `git diff` (unstaged + staged summary) for quick inspection."""
+    """Return `git diff` (capped to avoid freezing the browser on huge diffs)."""
     cwd_path = validate_cwd(cwd)
     git_exe = resolve_cli_executable("git")
     if not git_exe:
@@ -326,7 +351,6 @@ def get_git_diff(cwd: str) -> dict[str, Any]:
         shell=False,
     )
     if proc.returncode != 0:
-        # Repo might have no commits yet; fall back to plain `git diff`
         proc = subprocess.run(
             build_popen_args(git_exe, ["diff"]),
             cwd=str(cwd_path),
@@ -337,10 +361,15 @@ def get_git_diff(cwd: str) -> dict[str, Any]:
             timeout=10,
             shell=False,
         )
-    return {"ok": True, "diff": proc.stdout}
+    diff_text = proc.stdout
+    truncated = False
+    if len(diff_text) > MAX_GIT_DIFF_BYTES:
+        diff_text = diff_text[:MAX_GIT_DIFF_BYTES] + "\n\n... [diff tronqué à 200 Ko]"
+        truncated = True
+    return {"ok": True, "diff": diff_text, "truncated": truncated}
 
 
-def build_workspace_snapshot(cwd_path: Path, max_entries: int = 40) -> str:
+def build_workspace_snapshot(cwd_path: Path, max_entries: int = 35) -> str:
     """Create a concise directory listing to help Gemini 4 Neon plan accurately."""
     ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
     entries: list[str] = []
@@ -364,18 +393,23 @@ def build_workspace_snapshot(cwd_path: Path, max_entries: int = 40) -> str:
 
 
 def build_planner_command(agy_exe: str, prompt: str) -> list[str]:
+    """Use Gemini 4 Neon with `--effort low` for fast structured JSON planning."""
     schema_str = json.dumps(PLAN_JSON_SCHEMA, ensure_ascii=False)
     return build_popen_args(
         agy_exe,
         [
             "--model",
             "gemini-4-neon",
+            "--effort",
+            "low",
+            "--print-timeout",
+            f"{PLAN_TIMEOUT_SEC}s",
             "--output-format",
             "json",
             "--json-schema",
             schema_str,
             "-p",
-            prompt,
+            clamp_prompt(prompt),
         ],
     )
 
@@ -385,8 +419,13 @@ def build_step_command(
     prompt: str,
     agy_exe: Optional[str],
     claude_exe: Optional[str],
+    *,
+    effort: Optional[str] = None,
+    stream_json: bool = True,
 ) -> tuple[list[str], str]:
     """Return (popen_args, display_command) for a step execution."""
+    safe_prompt = clamp_prompt(prompt)
+
     if model_id == "claude-opus-5.5":
         if not claude_exe:
             raise RuntimeError(
@@ -395,18 +434,20 @@ def build_step_command(
             )
         raw_args = [
             "-p",
-            prompt,
+            safe_prompt,
             "--model",
             "opus",
             "--effort",
-            "medium",
+            effort or "medium",
             "--allowedTools",
             CLAUDE_ALLOWED_TOOLS,
         ]
-        display = f'claude -p "<prompt>" --model opus --effort medium --allowedTools "{CLAUDE_ALLOWED_TOOLS}"'
+        display = (
+            f'claude -p "<prompt>" --model opus --effort {effort or "medium"} '
+            f'--allowedTools "{CLAUDE_ALLOWED_TOOLS}"'
+        )
         return build_popen_args(claude_exe, raw_args), display
 
-    # Gemini 4 Neon or Gemini 4 Hydrogen via `agy`
     if not agy_exe:
         raise RuntimeError(
             "Le CLI `agy` est introuvable dans le PATH. "
@@ -417,11 +458,67 @@ def build_step_command(
         "--model",
         agy_model,
         "--mode=accept-edits",
-        "-p",
-        prompt,
+        "--print-timeout",
+        f"{STEP_TIMEOUT_SEC}s",
     ]
-    display = f'agy --model {agy_model} --mode=accept-edits -p "<prompt>"'
+    if effort:
+        raw_args.extend(["--effort", effort])
+    if stream_json:
+        raw_args.extend(["--output-format", "stream-json"])
+    raw_args.extend(["-p", safe_prompt])
+
+    eff_part = f" --effort {effort}" if effort else ""
+    display = f'agy --model {agy_model}{eff_part} --mode=accept-edits -p "<prompt>"'
     return build_popen_args(agy_exe, raw_args), display
+
+
+# ---------------------------------------------------------------------------
+# NDJSON Stream Parser for `agy --output-format stream-json`
+# ---------------------------------------------------------------------------
+
+
+def parse_agy_stream_line(line: str) -> dict[str, Any]:
+    """Parse a single NDJSON line from `agy --output-format stream-json`.
+
+    Returns one of:
+    - {"kind": "delta", "text": "..."}
+    - {"kind": "tool", "name": "..."}
+    - {"kind": "result", "response": "...", "status": "..."}
+    - {"kind": "raw", "text": "..."}   (non-JSON fallback, e.g. stderr notice)
+    - {"kind": "ignore"}
+    """
+    stripped = line.strip()
+    if not stripped:
+        return {"kind": "ignore"}
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return {"kind": "raw", "text": line}
+
+    if not isinstance(obj, dict):
+        return {"kind": "ignore"}
+
+    event_name = obj.get("event")
+    if event_name == "step_update":
+        su = obj.get("step_update") or {}
+        delta = su.get("text_delta")
+        if isinstance(delta, str) and delta:
+            return {"kind": "delta", "text": delta}
+        step_type = str(su.get("step_type") or "")
+        state = str(su.get("state") or "")
+        if step_type and step_type not in ("user_input", "agent_response") and state == "ACTIVE":
+            return {"kind": "tool", "name": step_type}
+        return {"kind": "ignore"}
+
+    if event_name == "result":
+        res = obj.get("result") or {}
+        return {
+            "kind": "result",
+            "status": str(res.get("status") or ""),
+            "response": str(res.get("response") or ""),
+        }
+
+    return {"kind": "ignore"}
 
 
 # ---------------------------------------------------------------------------
@@ -435,14 +532,12 @@ def _extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     if not cleaned:
         return None
 
-    # Direct JSON parse
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
-            # Some CLIs wrap structured output in {"result": "..."} or {"response": "..."}
             if "steps" in parsed:
                 return parsed
-            for key in ("result", "response", "output", "text", "content", "structured_output"):
+            for key in ("structured_output", "result", "response", "output", "text", "content"):
                 nested = parsed.get(key)
                 if isinstance(nested, dict) and "steps" in nested:
                     return nested
@@ -453,7 +548,6 @@ def _extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     except json.JSONDecodeError:
         pass
 
-    # Look for ```json ... ``` fenced block
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
     if fence_match:
         try:
@@ -463,7 +557,6 @@ def _extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
 
-    # Fallback: outermost { ... }
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
@@ -534,28 +627,22 @@ def build_planner_prompt(
     """Build the system/planning prompt for Gemini 4 Neon."""
     snapshot = build_workspace_snapshot(cwd_path)
     recent_history_lines: list[str] = []
-    for msg in history[-6:]:
+    for msg in history[-4:]:
         role = "Utilisateur" if msg.get("role") == "user" else "Assistant"
-        content = str(msg.get("content") or "")[:500]
+        content = str(msg.get("content") or "")[:360]
         recent_history_lines.append(f"{role}: {content}")
     history_block = "\n".join(recent_history_lines) if recent_history_lines else "(nouvelle conversation)"
 
     return (
         "Tu es Gemini 4 Neon, l'orchestrateur principal de Clodo PT.\n"
-        "Analyse la demande utilisateur et le dossier de projet, puis retourne UNIQUEMENT "
-        "un objet JSON valide respectant le schéma fourni.\n\n"
+        "Retourne UNIQUEMENT un objet JSON valide respectant le schéma fourni (aucun outil nécessaire).\n\n"
         "RÈGLES DE ROUTAGE STRICTES :\n"
-        "- `simple` (Gemini 4 Hydrogen) : petits ajustements CSS, modifications de textes, "
-        "renommages simples, questions rapides ou résumés courts.\n"
-        "- `normal` (Gemini 4 Neon) : majorité du travail — analyse, création/modification de fichiers, "
-        "logique métier standard, intégration front/back, UI/CSS courant, vérification globale.\n"
-        "- `complex` (Claude Opus 5.5) : UNIQUEMENT pour les sous-tâches à forte difficulté "
-        "(algorithmes délicats, bugs persistants complexes, refactorings critiques, ou design UI/layout très exigeant). "
-        "Ne délègue à `complex` que si c'est réellement justifié.\n\n"
-        "Privilégie un plan concis (1 à 4 étapes maximum). Chaque `prompt` d'étape doit être "
-        "clair, ciblé et directement exécutable dans le dossier courant.\n\n"
-        f"DOSSIER DE PROJET (`cwd`) : {cwd_path}\n"
-        f"APERÇU DES FICHIERS :\n{snapshot}\n\n"
+        "- `simple` (Gemini 4 Hydrogen) : questions rapides, vérifications simples, petits ajustements CSS/textes, renommages ou résumés.\n"
+        "- `normal` (Gemini 4 Neon) : majorité du travail — création/modification de fichiers, logique métier, intégration front/back, UI courante.\n"
+        "- `complex` (Claude Opus 5.5) : UNIQUEMENT pour les sous-tâches très difficiles (algorithmes délicats, bugs persistants, refactorings critiques).\n\n"
+        "Privilégie 1 seule étape quand la demande est simple, 2 à 4 étapes max sinon.\n\n"
+        f"DOSSIER (`cwd`) : {cwd_path}\n"
+        f"FICHIERS :\n{snapshot}\n\n"
         f"HISTORIQUE RÉCENT :\n{history_block}\n\n"
         f"DEMANDE UTILISATEUR :\n{user_message}\n"
     )
@@ -607,8 +694,9 @@ class Orchestrator:
         cmd: list[str],
         cwd: Path,
         state: RunState,
+        timeout_sec: int = STEP_TIMEOUT_SEC,
     ) -> AsyncGenerator[tuple[str, Any], None]:
-        """Run a subprocess with `shell=False` and yield ('chunk', text) then ('exit', code)."""
+        """Run a subprocess with `shell=False`, watchdog timeout, and line streaming."""
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
@@ -642,8 +730,11 @@ class Orchestrator:
                 proc.stdout.close()
                 if state.cancelled and proc.poll() is None:
                     proc.terminate()
-                returncode = proc.wait()
+                returncode = proc.wait(timeout=10)
                 loop.call_soon_threadsafe(queue.put_nowait, ("exit", returncode))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", "Sous-processus expiré (timeout)."))
             except Exception as exc:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
             finally:
@@ -656,9 +747,22 @@ class Orchestrator:
                 gc.collect()
 
         worker_task = asyncio.create_task(asyncio.to_thread(_worker))
+        deadline = time.monotonic() + timeout_sec
         try:
             while True:
-                kind, payload = await queue.get()
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    state.cancelled = True
+                    proc = state.active_proc
+                    if proc and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    yield "error", f"Délai d'exécution dépassé ({timeout_sec}s)."
+                    break
                 yield kind, payload
                 if kind in ("exit", "error"):
                     break
@@ -673,7 +777,7 @@ class Orchestrator:
         history: list[dict[str, Any]],
         state: RunState,
     ) -> tuple[dict[str, Any], Optional[str]]:
-        """Invoke Gemini 4 Neon in JSON schema mode to build an orchestration plan."""
+        """Invoke Gemini 4 Neon (--effort low) in JSON schema mode to build a plan."""
         planner_prompt = build_planner_prompt(user_message, cwd_path, history)
         cmd = build_planner_command(agy_exe, planner_prompt)
 
@@ -681,7 +785,9 @@ class Orchestrator:
         exit_code = 0
         error_msg: Optional[str] = None
 
-        async for kind, payload in self._run_subprocess_stream(cmd, cwd_path, state):
+        async for kind, payload in self._run_subprocess_stream(
+            cmd, cwd_path, state, timeout_sec=PLAN_TIMEOUT_SEC
+        ):
             if kind == "chunk":
                 collected.append(payload)
             elif kind == "error":
@@ -698,7 +804,6 @@ class Orchestrator:
         if parsed and exit_code == 0:
             return normalize_plan(parsed, user_message), None
 
-        # Graceful fallback if JSON planning failed or returned non-JSON
         fallback_note = (
             error_msg
             or f"Planification JSON non structurée (code {exit_code}) — bascule sur exécution directe Gemini 4 Neon."
@@ -720,6 +825,87 @@ class Orchestrator:
             user_message,
         )
         return fallback_plan, fallback_note
+
+    async def _execute_cli_step(
+        self,
+        *,
+        step_id: int,
+        model_id: str,
+        cmd: list[str],
+        cwd_path: Path,
+        state: RunState,
+        is_agy_stream: bool,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Run a single CLI step and yield token/status/step_result events."""
+        buffer: list[str] = []
+        raw_fallback: list[str] = []
+        final_result_text: Optional[str] = None
+        exit_code = 0
+        step_err: Optional[str] = None
+
+        async for kind, payload in self._run_subprocess_stream(cmd, cwd_path, state):
+            if kind == "chunk":
+                if is_agy_stream:
+                    parsed = parse_agy_stream_line(payload)
+                    pkind = parsed["kind"]
+                    if pkind == "delta":
+                        buffer.append(parsed["text"])
+                        yield {
+                            "type": "token",
+                            "step_id": step_id,
+                            "model": model_id,
+                            "content": parsed["text"],
+                        }
+                    elif pkind == "tool":
+                        yield {
+                            "type": "status",
+                            "model": model_id,
+                            "model_label": MODEL_PROFILES[model_id]["label"],
+                            "message": f"Outil actif : {parsed['name']}…",
+                        }
+                    elif pkind == "result":
+                        if parsed.get("response"):
+                            final_result_text = parsed["response"]
+                    elif pkind == "raw":
+                        raw_fallback.append(parsed["text"])
+                else:
+                    buffer.append(payload)
+                    yield {
+                        "type": "token",
+                        "step_id": step_id,
+                        "model": model_id,
+                        "content": payload,
+                    }
+            elif kind == "error":
+                step_err = str(payload)
+                exit_code = 1
+            elif kind == "exit":
+                exit_code = int(payload)
+
+        text = "".join(buffer).strip()
+        if not text and final_result_text:
+            text = final_result_text.strip()
+            yield {
+                "type": "token",
+                "step_id": step_id,
+                "model": model_id,
+                "content": text,
+            }
+        elif not text and raw_fallback:
+            text = "".join(raw_fallback).strip()
+            yield {
+                "type": "token",
+                "step_id": step_id,
+                "model": model_id,
+                "content": text,
+            }
+
+        yield {
+            "type": "_internal_step_result",
+            "text": text,
+            "exit_code": exit_code,
+            "error": step_err,
+        }
 
     async def stream_orchestration(
         self,
@@ -827,7 +1013,7 @@ class Orchestrator:
                     "type": "status",
                     "model": "gemini-4-neon",
                     "model_label": MODEL_PROFILES["gemini-4-neon"]["label"],
-                    "message": "Analyse du dépôt et génération du plan JSON par Gemini 4 Neon…",
+                    "message": "Planification rapide par Gemini 4 Neon…",
                 }
                 if "gemini-4-neon" not in models_used:
                     models_used.append("gemini-4-neon")
@@ -845,7 +1031,7 @@ class Orchestrator:
                     "warning": plan_warning,
                 }
 
-            # 2. Execute each step in order
+            # 2. Execute each step sequentially
             previous_context: list[str] = []
             for step in plan["steps"]:
                 if state.cancelled:
@@ -859,7 +1045,6 @@ class Orchestrator:
                 if model_id not in models_used:
                     models_used.append(model_id)
 
-                # Pass previous step summary so multi-step execution stays coherent
                 effective_prompt = step["prompt"]
                 if previous_context:
                     ctx_joined = "\n\n".join(previous_context[-2:])
@@ -896,35 +1081,91 @@ class Orchestrator:
                 }
 
                 t0 = time.monotonic()
-                step_buffer: list[str] = []
+                step_text = ""
                 exit_code = 0
                 step_err: Optional[str] = None
+                is_agy = profile["cli"] == "agy"
 
-                async for kind, payload in self._run_subprocess_stream(cmd, cwd_path, state):
-                    if kind == "chunk":
-                        step_buffer.append(payload)
-                        yield {
-                            "type": "token",
-                            "step_id": step_id,
-                            "model": model_id,
-                            "content": payload,
-                        }
-                    elif kind == "error":
-                        step_err = str(payload)
-                        exit_code = 1
-                    elif kind == "exit":
-                        exit_code = int(payload)
+                async for ev in self._execute_cli_step(
+                    step_id=step_id,
+                    model_id=model_id,
+                    cmd=cmd,
+                    cwd_path=cwd_path,
+                    state=state,
+                    is_agy_stream=is_agy,
+                ):
+                    if ev["type"] == "_internal_step_result":
+                        step_text = ev["text"]
+                        exit_code = ev["exit_code"]
+                        step_err = ev["error"]
+                    else:
+                        yield ev
 
                 duration_ms = int((time.monotonic() - t0) * 1000)
-                step_text = "".join(step_buffer).strip()
 
                 if state.cancelled:
                     step["status"] = "cancelled"
                     yield {"type": "cancelled", "message": "Orchestration interrompue."}
                     return
 
-                # Automatic escalation to Claude Opus 5.5 if a Neon `normal` step fails
+                # Fallback 1: Claude Opus hit quota/rate-limit -> fall back to Gemini 4 Neon (--effort high)
                 if (
+                    exit_code != 0
+                    and model_id == "claude-opus-5.5"
+                    and is_quota_error(step_text or step_err or "")
+                    and agy_exe
+                ):
+                    yield {
+                        "type": "status",
+                        "model": "gemini-4-neon",
+                        "model_label": MODEL_PROFILES["gemini-4-neon"]["label"],
+                        "message": "Quota Claude Opus atteint — bascule automatique vers Gemini 4 Neon (effort high)…",
+                    }
+                    if "gemini-4-neon" not in models_used:
+                        models_used.append("gemini-4-neon")
+
+                    fb_cmd, fb_display = build_step_command(
+                        "gemini-4-neon",
+                        effective_prompt,
+                        agy_exe,
+                        claude_exe,
+                        effort="high",
+                    )
+                    step["model"] = "gemini-4-neon"
+                    step["model_label"] = "Gemini 4 Neon (fallback)"
+                    step["escalated"] = True
+
+                    yield {
+                        "type": "step_start",
+                        "step_id": step_id,
+                        "title": f"{step['title']} (fallback Neon high)",
+                        "complexity": "complex",
+                        "model": "gemini-4-neon",
+                        "model_label": MODEL_PROFILES["gemini-4-neon"]["label"],
+                        "cli": "agy",
+                        "command": fb_display,
+                        "escalated": True,
+                    }
+
+                    t0 = time.monotonic()
+                    async for ev in self._execute_cli_step(
+                        step_id=step_id,
+                        model_id="gemini-4-neon",
+                        cmd=fb_cmd,
+                        cwd_path=cwd_path,
+                        state=state,
+                        is_agy_stream=True,
+                    ):
+                        if ev["type"] == "_internal_step_result":
+                            step_text = ev["text"]
+                            exit_code = ev["exit_code"]
+                            step_err = ev["error"]
+                        else:
+                            yield ev
+                    duration_ms = int((time.monotonic() - t0) * 1000)
+
+                # Fallback 2: Neon normal step failed -> auto-escalate to Claude Opus 5.5
+                elif (
                     exit_code != 0
                     and auto_escalate
                     and routing_mode == "auto"
@@ -945,7 +1186,7 @@ class Orchestrator:
 
                     escalated_prompt = (
                         f"Escalade après échec de Gemini 4 Neon (code {exit_code}).\n"
-                        f"Sortie / erreur précédente :\n{(step_text or step_err or '')[-2000:]}\n\n"
+                        f"Sortie / erreur précédente :\n{(step_text or step_err or '')[-1500:]}\n\n"
                         f"Consigne ciblée à résoudre :\n{effective_prompt}"
                     )
                     esc_cmd, esc_display = build_step_command(
@@ -968,28 +1209,22 @@ class Orchestrator:
                         "escalated": True,
                     }
 
-                    esc_buffer: list[str] = []
                     t0 = time.monotonic()
-                    exit_code = 0
-                    step_err = None
-                    async for kind, payload in self._run_subprocess_stream(
-                        esc_cmd, cwd_path, state
+                    async for ev in self._execute_cli_step(
+                        step_id=step_id,
+                        model_id="claude-opus-5.5",
+                        cmd=esc_cmd,
+                        cwd_path=cwd_path,
+                        state=state,
+                        is_agy_stream=False,
                     ):
-                        if kind == "chunk":
-                            esc_buffer.append(payload)
-                            yield {
-                                "type": "token",
-                                "step_id": step_id,
-                                "model": "claude-opus-5.5",
-                                "content": payload,
-                            }
-                        elif kind == "error":
-                            step_err = str(payload)
-                            exit_code = 1
-                        elif kind == "exit":
-                            exit_code = int(payload)
+                        if ev["type"] == "_internal_step_result":
+                            step_text = ev["text"]
+                            exit_code = ev["exit_code"]
+                            step_err = ev["error"]
+                        else:
+                            yield ev
                     duration_ms = int((time.monotonic() - t0) * 1000)
-                    step_text = "".join(esc_buffer).strip()
 
                 step["status"] = "done" if exit_code == 0 else "failed"
                 step["duration_ms"] = duration_ms
