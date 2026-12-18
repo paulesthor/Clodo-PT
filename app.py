@@ -55,6 +55,67 @@ _status_cache: dict[str, Any] = {"ts": 0.0, "clis": None, "tailscale": None}
 
 
 # ---------------------------------------------------------------------------
+# Multi-Device Real-Time Sync Hub (PC <-> Phone SSE Broadcast)
+# ---------------------------------------------------------------------------
+
+
+class SyncHub:
+    """Broadcasts live conversation & streaming events to all connected clients."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._active_runs: dict[str, dict[str, Any]] = {}
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=400)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(q)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        conv_id = event.get("conversation_id")
+        etype = event.get("type")
+        if conv_id:
+            if etype == "sync_run_start":
+                self._active_runs[conv_id] = {
+                    "run_id": event.get("run_id"),
+                    "plan": None,
+                    "text": "",
+                    "model": "gemini-4-neon",
+                    "status": "Initialisation…",
+                }
+            elif conv_id in self._active_runs:
+                run = self._active_runs[conv_id]
+                if etype == "plan":
+                    run["plan"] = event.get("plan")
+                elif etype == "status":
+                    run["model"] = event.get("model") or run["model"]
+                    run["status"] = event.get("message") or ""
+                elif etype == "step_start":
+                    run["model"] = event.get("model") or run["model"]
+                    run["status"] = f"Step {event.get('step_id')}: {event.get('title')}"
+                elif etype == "token":
+                    run["text"] += str(event.get("content") or "")
+                elif etype in ("done", "error", "cancelled", "plan_review"):
+                    self._active_runs.pop(conv_id, None)
+
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    def get_active_run(self, conv_id: str) -> Optional[dict[str, Any]]:
+        run = self._active_runs.get(conv_id)
+        return dict(run) if run else None
+
+
+sync_hub = SyncHub()
+
+
+# ---------------------------------------------------------------------------
 # Lightweight SQLite Conversation Store (zero external DB footprint)
 # ---------------------------------------------------------------------------
 
@@ -340,6 +401,7 @@ class UploadFileRequest(BaseModel):
 
 class ChatStreamRequest(BaseModel):
     conversation_id: Optional[str] = None
+    client_id: Optional[str] = None
     message: str = Field(..., min_length=1)
     cwd: str = Field(default_factory=lambda: str(BASE_DIR))
     routing_mode: str = Field(
@@ -357,6 +419,7 @@ class ChatStreamRequest(BaseModel):
 
 class ExecutePlanRequest(BaseModel):
     conversation_id: str
+    client_id: Optional[str] = None
     cwd: str = Field(default_factory=lambda: str(BASE_DIR))
     plan: dict[str, Any]
     routing_mode: str = Field(
@@ -389,6 +452,38 @@ async def index(request: Request) -> HTMLResponse:
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {"ok": True, "busy": orchestrator.is_busy}
+
+
+@app.get("/api/events")
+async def api_events(request: Request) -> StreamingResponse:
+    """Global SSE channel synchronizing conversations & live streaming across PC and mobile."""
+    queue = sync_hub.subscribe()
+
+    async def stream() -> AsyncGenerator[str, None]:
+        try:
+            yield 'data: {"type":"sync_connected"}\n\n'
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            raise
+        finally:
+            sync_hub.unsubscribe(queue)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +653,10 @@ async def get_conversation(conv_id: str) -> dict[str, Any]:
     conv = store.get(conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation introuvable")
-    return {"conversation": conv}
+    return {
+        "conversation": conv,
+        "active_run": sync_hub.get_active_run(conv_id),
+    }
 
 
 @app.patch("/api/conversations/{conv_id}")
@@ -582,6 +680,7 @@ async def delete_conversation(conv_id: str) -> dict[str, Any]:
     ok = await store.delete(conv_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Conversation introuvable")
+    sync_hub.publish({"type": "sync_conversations_changed", "conversation_id": conv_id})
     return {"deleted": True}
 
 
@@ -635,15 +734,37 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
         "timestamp": time.time(),
     }
     await store.append_message(conv_id, user_msg)
+    updated_conv = store.get(conv_id)
+    conv_title = updated_conv["title"] if updated_conv else "Session"
 
     run_id = uuid.uuid4().hex[:12]
+    origin_client = payload.client_id
+
+    # Broadcast user message & run start immediately to all other connected devices (PC <-> Phone)
+    sync_hub.publish(
+        {
+            "type": "sync_user_message",
+            "conversation_id": conv_id,
+            "title": conv_title,
+            "run_id": run_id,
+            "origin_client": origin_client,
+            "message": user_msg,
+        }
+    )
+    sync_hub.publish(
+        {
+            "type": "sync_run_start",
+            "conversation_id": conv_id,
+            "run_id": run_id,
+            "origin_client": origin_client,
+        }
+    )
 
     async def event_generator() -> AsyncGenerator[str, None]:
-        updated_conv = store.get(conv_id)
         init_event = {
             "type": "conversation",
             "conversation_id": conv_id,
-            "title": updated_conv["title"] if updated_conv else "Session",
+            "title": conv_title,
             "run_id": run_id,
         }
         yield f"data: {json.dumps(init_event, ensure_ascii=False)}\n\n"
@@ -679,9 +800,25 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
                             agy_session_id=sess.get("agy"),
                             claude_session_id=sess.get("claude"),
                         )
+                sync_hub.publish(
+                    {
+                        **event,
+                        "conversation_id": conv_id,
+                        "run_id": run_id,
+                        "origin_client": origin_client,
+                    }
+                )
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
             orchestrator.cancel_run(run_id)
+            sync_hub.publish(
+                {
+                    "type": "cancelled",
+                    "conversation_id": conv_id,
+                    "run_id": run_id,
+                    "origin_client": origin_client,
+                }
+            )
             raise
 
     return StreamingResponse(
@@ -710,6 +847,16 @@ async def execute_plan_stream(payload: ExecutePlanRequest) -> StreamingResponse:
     conv_id = conv["id"]
     history_snapshot = list(conv.get("messages", []))
     run_id = uuid.uuid4().hex[:12]
+    origin_client = payload.client_id
+
+    sync_hub.publish(
+        {
+            "type": "sync_run_start",
+            "conversation_id": conv_id,
+            "run_id": run_id,
+            "origin_client": origin_client,
+        }
+    )
 
     async def event_generator() -> AsyncGenerator[str, None]:
         init_event = {
@@ -750,9 +897,25 @@ async def execute_plan_stream(payload: ExecutePlanRequest) -> StreamingResponse:
                             agy_session_id=sess.get("agy"),
                             claude_session_id=sess.get("claude"),
                         )
+                sync_hub.publish(
+                    {
+                        **event,
+                        "conversation_id": conv_id,
+                        "run_id": run_id,
+                        "origin_client": origin_client,
+                    }
+                )
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
             orchestrator.cancel_run(run_id)
+            sync_hub.publish(
+                {
+                    "type": "cancelled",
+                    "conversation_id": conv_id,
+                    "run_id": run_id,
+                    "origin_client": origin_client,
+                }
+            )
             raise
 
     return StreamingResponse(

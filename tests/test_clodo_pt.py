@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 import orchestrator as o
-from app import SQLiteConversationStore, app
+from app import SQLiteConversationStore, SyncHub, app
 
 
 async def _asgi_request(method: str, path: str, query: str = "", body: bytes = b"") -> tuple[int, str]:
@@ -240,6 +240,25 @@ class SQLiteAndApiTests(unittest.TestCase):
                 self.assertIsNone(db.get(conv["id"]))
 
         asyncio.run(_check())
+
+    def test_sync_hub_broadcast_and_snapshot(self) -> None:
+        hub = SyncHub()
+        q1 = hub.subscribe()
+        q2 = hub.subscribe()
+        hub.publish({"type": "sync_run_start", "conversation_id": "c1", "run_id": "r1"})
+        hub.publish({"type": "token", "conversation_id": "c1", "content": "Hello "})
+        hub.publish({"type": "token", "conversation_id": "c1", "content": "phone"})
+
+        snap = hub.get_active_run("c1")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["text"], "Hello phone")
+        self.assertEqual(q1.qsize(), 3)
+        self.assertEqual(q2.qsize(), 3)
+
+        hub.publish({"type": "done", "conversation_id": "c1", "content": "Hello phone"})
+        self.assertIsNone(hub.get_active_run("c1"))
+        hub.unsubscribe(q1)
+        hub.unsubscribe(q2)
 
     def test_fastapi_routes(self) -> None:
         async def _check() -> None:

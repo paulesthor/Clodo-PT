@@ -10,6 +10,7 @@
   };
 
   const state = {
+    clientId: Math.random().toString(36).slice(2, 12),
     conversationId: null,
     cwd: document.body.dataset.defaultCwd || "",
     conversations: [],
@@ -24,6 +25,8 @@
     runStartTs: 0,
     pendingAttachments: [],
     lastClis: null,
+    remoteLive: null,
+    eventSource: null,
   };
 
   const els = {
@@ -396,8 +399,9 @@
   async function openConversation(convId) {
     const res = await fetch(`/api/conversations/${convId}`);
     if (!res.ok) return;
-    const { conversation } = await res.json();
+    const { conversation, active_run } = await res.json();
     state.conversationId = conversation.id;
+    state.remoteLive = null;
     state.cwd = conversation.cwd || state.cwd;
     els.cwdInput.value = state.cwd;
     els.chatTitle.textContent = conversation.title || "Session";
@@ -414,6 +418,12 @@
       }
       scrollToBottom();
     }
+
+    // If another device (PC/phone) is currently streaming in this conversation, attach live!
+    if (active_run && !state.streaming) {
+      attachRemoteLiveBlock(active_run);
+    }
+
     renderHistoryList();
     refreshStatus();
   }
@@ -765,6 +775,7 @@
                       "/api/chat/execute_plan",
                       {
                         conversation_id: state.conversationId,
+                        client_id: state.clientId,
                         cwd: state.cwd,
                         plan: approvedPlan,
                         routing_mode: els.routingModeSelect.value,
@@ -903,6 +914,7 @@
       "/api/chat/stream",
       {
         conversation_id: state.conversationId,
+        client_id: state.clientId,
         message: effectiveMsg,
         cwd: state.cwd,
         routing_mode: els.routingModeSelect.value,
@@ -1177,7 +1189,187 @@
     }
   });
 
+  // -------------------------------------------------------------------------
+  // Multi-Device Real-Time Sync (PC <-> Phone via /api/events)
+  // -------------------------------------------------------------------------
+
+  function attachRemoteLiveBlock(snapshot = null) {
+    const live = createLiveAssistantBlock();
+    const ctx = {
+      live,
+      plan: snapshot?.plan || null,
+      text: snapshot?.text || "",
+      model: snapshot?.model || "gemini-4-neon",
+    };
+    if (ctx.plan) {
+      live.planSlot.appendChild(buildPlanElement(ctx.plan, null, true));
+    }
+    if (ctx.text) {
+      live.contentEl.innerHTML = renderMarkdown(ctx.text);
+    }
+    const label = MODEL_NAMES[ctx.model] || "Gemini Neon";
+    live.headerBar.innerHTML =
+      `<span class="model-heading">${escapeHtml(label)}</span>` +
+      `<span class="msg-status-note">${escapeHtml(snapshot?.status || "Synchronisé en direct…")}</span>`;
+    state.remoteLive = ctx;
+    els.chatSubtitle.textContent = "Live sync (autre appareil)…";
+    scrollToBottom();
+    return ctx;
+  }
+
+  function handleSyncEvent(evt) {
+    if (!evt || !evt.type || evt.type === "sync_connected") return;
+    if (evt.origin_client && evt.origin_client === state.clientId) return;
+
+    if (evt.type === "sync_conversations_changed") {
+      loadConversationsList();
+      if (state.conversationId === evt.conversation_id) {
+        startNewConversation();
+      }
+      return;
+    }
+
+    if (evt.type === "sync_user_message") {
+      loadConversationsList();
+      // Auto-follow if viewing same conversation or sitting on an empty New Session
+      if (state.conversationId === null) {
+        state.conversationId = evt.conversation_id;
+        if (evt.title) els.chatTitle.textContent = evt.title;
+      }
+      if (state.conversationId === evt.conversation_id) {
+        if (evt.title) els.chatTitle.textContent = evt.title;
+        const msg = evt.message || {};
+        appendUserMessage(msg.content || "", msg.attachments || []);
+        state.remoteLive = null;
+      }
+      return;
+    }
+
+    if (evt.conversation_id !== state.conversationId) {
+      if (evt.type === "done") loadConversationsList();
+      return;
+    }
+
+    if (evt.type === "sync_run_start") {
+      if (!state.remoteLive) attachRemoteLiveBlock();
+      return;
+    }
+
+    const ctx = state.remoteLive || attachRemoteLiveBlock();
+    const { live } = ctx;
+
+    function setHeader(modelId, note = "") {
+      ctx.model = modelId || ctx.model;
+      const label = MODEL_NAMES[ctx.model] || "Gemini Neon";
+      live.headerBar.innerHTML =
+        `<span class="model-heading">${escapeHtml(label)}</span>` +
+        (note ? `<span class="msg-status-note">${escapeHtml(note)}</span>` : "");
+    }
+
+    function rerenderPlan(open = true) {
+      if (!ctx.plan) return;
+      const existing = live.planSlot.querySelector("details");
+      const shouldBeOpen = existing ? existing.open : open;
+      live.planSlot.innerHTML = "";
+      live.planSlot.appendChild(buildPlanElement(ctx.plan, null, shouldBeOpen));
+    }
+
+    switch (evt.type) {
+      case "status":
+        setHeader(evt.model, evt.message);
+        break;
+      case "plan":
+        ctx.plan = evt.plan;
+        rerenderPlan(true);
+        scrollToBottom();
+        break;
+      case "step_start":
+        setHeader(evt.model, `Step ${evt.step_id}: ${evt.title}`);
+        if (ctx.plan) {
+          const st = ctx.plan.steps.find((s) => s.id === evt.step_id);
+          if (st) { st.status = "running"; st.model = evt.model; }
+          rerenderPlan(true);
+        }
+        if (ctx.plan && ctx.plan.steps.length > 1) {
+          if (ctx.text) ctx.text += "\n\n---\n\n";
+          ctx.text += `### ${MODEL_NAMES[evt.model] || evt.model_label} — ${evt.title}\n\n`;
+          live.contentEl.innerHTML = renderMarkdown(ctx.text);
+        }
+        scrollToBottom();
+        break;
+      case "token":
+        ctx.text += evt.content || "";
+        live.contentEl.innerHTML = renderMarkdown(ctx.text);
+        scrollToBottom();
+        break;
+      case "step_done":
+        if (ctx.plan) {
+          const st = ctx.plan.steps.find((s) => s.id === evt.step_id);
+          if (st) { st.status = evt.status; st.duration_ms = evt.duration_ms; }
+          rerenderPlan(true);
+        }
+        break;
+      case "quota_update":
+        if (evt.quotas && state.lastClis) applyQuotaDisplay(state.lastClis, evt.quotas);
+        break;
+      case "error":
+      case "step_error": {
+        const errEl = document.createElement("div");
+        errEl.className = "msg-error";
+        errEl.textContent = evt.message || "Erreur pendant l'exécution.";
+        live.block.appendChild(errEl);
+        state.remoteLive = null;
+        els.chatSubtitle.textContent = "Active session";
+        break;
+      }
+      case "cancelled":
+        setHeader(ctx.model, "Stopped");
+        state.remoteLive = null;
+        els.chatSubtitle.textContent = "Active session";
+        break;
+      case "done": {
+        ctx.plan = evt.plan || ctx.plan;
+        rerenderPlan(true);
+        live.contentEl.innerHTML = renderMarkdown(evt.content || ctx.text || "_Terminé._");
+        const lastModel =
+          (evt.models_used && evt.models_used[evt.models_used.length - 1]) || ctx.model;
+        setHeader(lastModel, "");
+        if (evt.quotas && state.lastClis) applyQuotaDisplay(state.lastClis, evt.quotas);
+        if (evt.git) updateProjectHeader(state.cwd, evt.git);
+        state.remoteLive = null;
+        els.chatSubtitle.textContent = "Active session";
+        loadConversationsList();
+        scrollToBottom();
+        break;
+      }
+    }
+  }
+
+  function connectSyncEvents() {
+    if (state.eventSource) {
+      try { state.eventSource.close(); } catch {}
+    }
+    const es = new EventSource("/api/events");
+    es.onmessage = (msg) => {
+      try {
+        handleSyncEvent(JSON.parse(msg.data));
+      } catch {}
+    };
+    state.eventSource = es;
+  }
+
+  // Re-sync cleanly when returning to the phone browser tab after screen lock
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      loadConversationsList();
+      if (state.conversationId && !state.streaming && !state.remoteLive) {
+        openConversation(state.conversationId);
+      }
+    }
+  });
+
   // Init
   refreshStatus();
   loadConversationsList();
+  connectSyncEvents();
 })();
