@@ -129,6 +129,7 @@ def resolve_cli_executable(cli_name: str) -> Optional[str]:
         if appdata:
             search_dirs.append(Path(appdata) / "npm")
         if localappdata:
+            search_dirs.append(Path(localappdata) / cli_name / "bin")
             search_dirs.append(Path(localappdata) / "Programs" / cli_name)
             search_dirs.append(Path(localappdata) / "Microsoft" / "WinGet" / "Links")
         if userprofile:
