@@ -63,6 +63,8 @@
     promptInput: document.getElementById("promptInput"),
     routingModeSelect: document.getElementById("routingModeSelect"),
     autoEscalateToggle: document.getElementById("autoEscalateToggle"),
+    escalateToggleWrap: document.getElementById("escalateToggleWrap"),
+    escalateToggleLabel: document.getElementById("escalateToggleLabel"),
     btnSend: document.getElementById("btnSend"),
     previewPane: document.getElementById("previewPane"),
     previewUrlInput: document.getElementById("previewUrlInput"),
@@ -957,10 +959,21 @@
     if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files);
   });
 
+  function syncRoutingModeUi() {
+    const mode = els.routingModeSelect.value;
+    const isStrict = mode.startsWith("strict_");
+    els.autoEscalateToggle.disabled = isStrict;
+    els.escalateToggleWrap.classList.toggle("disabled", isStrict);
+    els.escalateToggleLabel.textContent = isStrict
+      ? "Strict : 1 seul modèle"
+      : "Auto-escalade Opus";
+  }
+
   // Persist user preferences in localStorage
+  const VALID_MODES = ["auto_fast", "auto_neon", "strict_hydrogen", "strict_neon", "strict_opus"];
   try {
     const savedMode = localStorage.getItem("clodo_routing_mode");
-    if (savedMode && ["auto", "neon", "opus", "hydrogen"].includes(savedMode)) {
+    if (savedMode && VALID_MODES.includes(savedMode)) {
       els.routingModeSelect.value = savedMode;
     }
     const savedEsc = localStorage.getItem("clodo_auto_escalate");
@@ -973,8 +986,10 @@
       els.previewExtLink.href = savedPreview;
     }
   } catch {}
+  syncRoutingModeUi();
 
   els.routingModeSelect.addEventListener("change", () => {
+    syncRoutingModeUi();
     try { localStorage.setItem("clodo_routing_mode", els.routingModeSelect.value); } catch {}
   });
   els.autoEscalateToggle.addEventListener("change", () => {

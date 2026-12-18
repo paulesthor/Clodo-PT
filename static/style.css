@@ -1039,6 +1039,11 @@ code, pre {
   accent-color: var(--olive-dark);
 }
 
+.pill-toggle.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .btn-send {
   display: inline-flex;
   align-items: center;

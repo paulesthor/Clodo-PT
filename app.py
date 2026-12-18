@@ -310,7 +310,10 @@ class ChatStreamRequest(BaseModel):
     conversation_id: Optional[str] = None
     message: str = Field(..., min_length=1)
     cwd: str = Field(default_factory=lambda: str(BASE_DIR))
-    routing_mode: str = Field(default="auto", pattern="^(auto|neon|hydrogen|opus)$")
+    routing_mode: str = Field(
+        default="auto_fast",
+        pattern="^(auto|auto_fast|auto_neon|neon|hydrogen|opus|strict_neon|strict_hydrogen|strict_opus)$",
+    )
     auto_escalate: bool = True
     attachments: list[dict[str, Any]] = Field(default_factory=list)
 

@@ -51,15 +51,21 @@ async def _asgi_request(method: str, path: str, query: str = "", body: bytes = b
 
 
 class OrchestratorTests(unittest.TestCase):
-    def test_planner_command_uses_neon_low_effort_and_schema(self) -> None:
-        cmd = o.build_planner_command(r"C:\bin\agy.exe", "Plan this task")
-        self.assertIn("--model", cmd)
-        self.assertIn("gemini-4-neon", cmd)
-        self.assertIn("--effort", cmd)
-        self.assertIn("low", cmd)
-        self.assertIn("--output-format", cmd)
-        self.assertIn("json", cmd)
-        self.assertIn("--json-schema", cmd)
+    def test_planner_command_supports_hydrogen_fast_and_neon_low_effort(self) -> None:
+        cmd_fast = o.build_planner_command(r"C:\bin\agy.exe", "Plan this task")
+        self.assertIn("--model", cmd_fast)
+        self.assertIn("gemini-4-hydrogen", cmd_fast)
+        self.assertNotIn("--effort", cmd_fast)
+        self.assertIn("--output-format", cmd_fast)
+        self.assertIn("json", cmd_fast)
+        self.assertIn("--json-schema", cmd_fast)
+
+        cmd_neon = o.build_planner_command(
+            r"C:\bin\agy.exe", "Plan this task", planner_model="gemini-4-neon"
+        )
+        self.assertIn("gemini-4-neon", cmd_neon)
+        self.assertIn("--effort", cmd_neon)
+        self.assertIn("low", cmd_neon)
 
     def test_step_commands_for_all_models(self) -> None:
         neon_cmd, _ = o.build_step_command(

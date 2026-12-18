@@ -483,16 +483,21 @@ def build_workspace_snapshot(cwd_path: Path, max_entries: int = 35) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_planner_command(agy_exe: str, prompt: str) -> list[str]:
-    """Use Gemini 4 Neon with `--effort low` for fast structured JSON planning."""
+def build_planner_command(
+    agy_exe: str,
+    prompt: str,
+    planner_model: str = "gemini-4-hydrogen",
+) -> list[str]:
+    """Build JSON-schema planner command (Hydrogen by default for ultra-fast routing)."""
     schema_str = json.dumps(PLAN_JSON_SCHEMA, ensure_ascii=False)
-    return build_popen_args(
-        agy_exe,
+    args = [
+        "--model",
+        planner_model,
+    ]
+    if planner_model == "gemini-4-neon":
+        args.extend(["--effort", "low"])
+    args.extend(
         [
-            "--model",
-            "gemini-4-neon",
-            "--effort",
-            "low",
             "--print-timeout",
             f"{PLAN_TIMEOUT_SEC}s",
             "--output-format",
@@ -501,8 +506,9 @@ def build_planner_command(agy_exe: str, prompt: str) -> list[str]:
             schema_str,
             "-p",
             clamp_prompt(prompt),
-        ],
+        ]
     )
+    return build_popen_args(agy_exe, args)
 
 
 def build_step_command(
@@ -868,10 +874,11 @@ class Orchestrator:
         cwd_path: Path,
         history: list[dict[str, Any]],
         state: RunState,
+        planner_model: str = "gemini-4-hydrogen",
     ) -> tuple[dict[str, Any], Optional[str]]:
-        """Invoke Gemini 4 Neon (--effort low) in JSON schema mode to build a plan."""
+        """Invoke the chosen planner model (Hydrogen or Neon) in JSON schema mode."""
         planner_prompt = build_planner_prompt(user_message, cwd_path, history)
-        cmd = build_planner_command(agy_exe, planner_prompt)
+        cmd = build_planner_command(agy_exe, planner_prompt, planner_model=planner_model)
 
         collected: list[str] = []
         exit_code = 0
@@ -1068,25 +1075,31 @@ class Orchestrator:
                 "routing_mode": routing_mode,
             }
 
+            # Normalize routing mode (supports both new explicit modes & legacy aliases)
+            strict_map = {
+                "strict_neon": ("normal", "gemini-4-neon", "Mode strict : Gemini 4 Neon uniquement"),
+                "neon": ("normal", "gemini-4-neon", "Mode strict : Gemini 4 Neon uniquement"),
+                "strict_hydrogen": ("simple", "gemini-4-hydrogen", "Mode strict : Gemini 4 Hydrogen uniquement"),
+                "hydrogen": ("simple", "gemini-4-hydrogen", "Mode strict : Gemini 4 Hydrogen uniquement"),
+                "strict_opus": ("complex", "claude-opus-5.5", "Mode strict : Claude Opus 5.5 uniquement"),
+                "opus": ("complex", "claude-opus-5.5", "Mode strict : Claude Opus 5.5 uniquement"),
+            }
+            is_strict = routing_mode in strict_map
+
             # 1. Build or construct the Orchestration Plan
-            if routing_mode in ("neon", "hydrogen", "opus"):
-                forced_map = {
-                    "neon": ("normal", "gemini-4-neon", "Mode forcé : Gemini 4 Neon"),
-                    "hydrogen": ("simple", "gemini-4-hydrogen", "Mode forcé : Gemini 4 Hydrogen"),
-                    "opus": ("complex", "claude-opus-5.5", "Mode forcé : Claude Opus 5.5"),
-                }
-                complexity, model_id, label = forced_map[routing_mode]
+            if is_strict:
+                complexity, model_id, label = strict_map[routing_mode]
                 plan = normalize_plan(
                     {
                         "summary": label,
-                        "reasoning": "Sélection manuelle du modèle par l'utilisateur.",
+                        "reasoning": "Mode strict activé : aucun autre modèle ne sera appelé.",
                         "steps": [
                             {
                                 "id": 1,
                                 "title": label,
                                 "complexity": complexity,
                                 "prompt": user_message,
-                                "rationale": "Routage manuel.",
+                                "rationale": "Routage strict (1 seul modèle).",
                             }
                         ],
                     },
@@ -1099,22 +1112,31 @@ class Orchestrator:
                         "type": "error",
                         "message": (
                             "Le CLI `agy` est introuvable dans le PATH. "
-                            "Installe/authentifie Antigravity CLI ou bascule manuellement sur Claude Opus 5.5."
+                            "Installe/authentifie Antigravity CLI ou passe en mode strict Claude Opus 5.5."
                         ),
                     }
                     return
 
+                planner_model = (
+                    "gemini-4-neon" if routing_mode == "auto_neon" else "gemini-4-hydrogen"
+                )
+                planner_label = MODEL_PROFILES[planner_model]["label"]
                 yield {
                     "type": "status",
-                    "model": "gemini-4-neon",
-                    "model_label": MODEL_PROFILES["gemini-4-neon"]["label"],
-                    "message": "Planification rapide par Gemini 4 Neon…",
+                    "model": planner_model,
+                    "model_label": planner_label,
+                    "message": f"Analyse & découpage rapide par {planner_label}…",
                 }
-                if "gemini-4-neon" not in models_used:
-                    models_used.append("gemini-4-neon")
+                if planner_model not in models_used:
+                    models_used.append(planner_model)
 
                 plan, plan_warning = await self._generate_plan(
-                    agy_exe, user_message, cwd_path, history, state
+                    agy_exe,
+                    user_message,
+                    cwd_path,
+                    history,
+                    state,
+                    planner_model=planner_model,
                 )
                 if state.cancelled:
                     yield {"type": "cancelled", "message": "Orchestration interrompue."}
@@ -1215,9 +1237,10 @@ class Orchestrator:
                         "quotas": self.quotas.snapshot(),
                     }
 
-                # Fallback 1: Claude Opus hit quota/rate-limit -> fall back to Gemini 4 Neon (--effort high)
+                # Fallback 1 (auto modes ONLY): Claude Opus hit quota -> fall back to Gemini 4 Neon (high)
                 if (
-                    exit_code != 0
+                    not is_strict
+                    and exit_code != 0
                     and model_id == "claude-opus-5.5"
                     and is_quota_error(step_text or step_err or "")
                     and agy_exe
@@ -1271,11 +1294,11 @@ class Orchestrator:
                             yield ev
                     duration_ms = int((time.monotonic() - t0) * 1000)
 
-                # Fallback 2: Neon normal step failed -> auto-escalate to Claude Opus 5.5
+                # Fallback 2 (auto modes ONLY): Neon normal step failed -> auto-escalate to Claude Opus 5.5
                 elif (
-                    exit_code != 0
+                    not is_strict
+                    and exit_code != 0
                     and auto_escalate
-                    and routing_mode == "auto"
                     and model_id == "gemini-4-neon"
                     and claude_exe
                 ):

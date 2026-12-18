@@ -175,15 +175,20 @@
                 </svg>
                 <span>Attach file</span>
               </button>
-              <select id="routingModeSelect" class="pill-select" title="Mode de routage">
-                <option value="auto" selected>Model: Auto (Neon/Opus)</option>
-                <option value="neon">Model: Gemini Neon</option>
-                <option value="opus">Model: Claude Opus (Medium)</option>
-                <option value="hydrogen">Model: Gemini Hydrogen</option>
+              <select id="routingModeSelect" class="pill-select" title="Mode de routage des modèles">
+                <optgroup label="Routage intelligent (Auto)">
+                  <option value="auto_fast" selected>Auto Éco (Routeur Hydrogen)</option>
+                  <option value="auto_neon">Auto Précis (Routeur Neon)</option>
+                </optgroup>
+                <optgroup label="Modèle strict (aucun autre appelé)">
+                  <option value="strict_hydrogen">Strict : Gemini Hydrogen</option>
+                  <option value="strict_neon">Strict : Gemini Neon</option>
+                  <option value="strict_opus">Strict : Claude Opus 5.5</option>
+                </optgroup>
               </select>
-              <label class="pill-toggle" title="Escalader automatiquement vers Claude Opus si une étape Neon échoue">
+              <label class="pill-toggle" id="escalateToggleWrap" title="Escalader automatiquement vers Claude Opus si une étape Neon échoue (modes Auto uniquement)">
                 <input type="checkbox" id="autoEscalateToggle" checked />
-                <span>Auto-escalade Opus</span>
+                <span id="escalateToggleLabel">Auto-escalade Opus</span>
               </label>
             </div>
             <button class="btn-send" id="btnSend" type="button">
