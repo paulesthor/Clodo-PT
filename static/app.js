@@ -1,12 +1,12 @@
-/* Clodo PT — Frontend SSE Client & UI Controller */
+/* Clodo PT — Frontend Controller (Deep Olive + Warm Cream + Live Preview) */
 
 (() => {
   "use strict";
 
-  const MODEL_META = {
-    "gemini-4-neon": { label: "Gemini 4 Neon", cls: "badge-neon" },
-    "claude-opus-5.5": { label: "Claude Opus 5.5", cls: "badge-opus" },
-    "gemini-4-hydrogen": { label: "Gemini 4 Hydrogen", cls: "badge-hydrogen" },
+  const MODEL_NAMES = {
+    "gemini-4-neon": "Gemini Neon",
+    "claude-opus-5.5": "Claude Opus (Medium)",
+    "gemini-4-hydrogen": "Gemini Hydrogen",
   };
 
   const state = {
@@ -18,38 +18,56 @@
     abortController: null,
     browseCurrent: "",
     browseParent: "",
+    previewMobile: false,
   };
 
-  // DOM Elements
   const els = {
     sidebar: document.getElementById("sidebar"),
     btnToggleSidebar: document.getElementById("btnToggleSidebar"),
     btnNewChat: document.getElementById("btnNewChat"),
-    cwdInput: document.getElementById("cwdInput"),
-    btnApplyCwd: document.getElementById("btnApplyCwd"),
-    btnBrowseCwd: document.getElementById("btnBrowseCwd"),
-    gitPill: document.getElementById("gitPill"),
-    btnGitDiff: document.getElementById("btnGitDiff"),
+    connDot: document.getElementById("connDot"),
+    connText: document.getElementById("connText"),
+    btnOpenProject: document.getElementById("btnOpenProject"),
+    projectName: document.getElementById("projectName"),
+    projectBranch: document.getElementById("projectBranch"),
     historyList: document.getElementById("historyList"),
     convCount: document.getElementById("convCount"),
     btnRefreshStatus: document.getElementById("btnRefreshStatus"),
-    cliAgyDot: document.getElementById("cliAgyDot"),
     cliAgyDetail: document.getElementById("cliAgyDetail"),
-    cliClaudeDot: document.getElementById("cliClaudeDot"),
+    cliAgyBar: document.getElementById("cliAgyBar"),
     cliClaudeDetail: document.getElementById("cliClaudeDetail"),
+    cliClaudeBar: document.getElementById("cliClaudeBar"),
+    tailscaleDot: document.getElementById("tailscaleDot"),
+    tailscaleDetail: document.getElementById("tailscaleDetail"),
     chatTitle: document.getElementById("chatTitle"),
-    topbarCwd: document.getElementById("topbarCwd"),
-    activeModelBadge: document.getElementById("activeModelBadge"),
-    activeModelLabel: document.getElementById("activeModelLabel"),
-    routingModeSelect: document.getElementById("routingModeSelect"),
+    chatSubtitle: document.getElementById("chatSubtitle"),
+    btnGitDiff: document.getElementById("btnGitDiff"),
+    btnTogglePreview: document.getElementById("btnTogglePreview"),
+    btnStop: document.getElementById("btnStop"),
     messagesViewport: document.getElementById("messagesViewport"),
     messagesList: document.getElementById("messagesList"),
     welcomeScreen: document.getElementById("welcomeScreen"),
+    welcomeCwd: document.getElementById("welcomeCwd"),
+    gitFooterLine: document.getElementById("gitFooterLine"),
+    gitFooterText: document.getElementById("gitFooterText"),
+    btnInlineDiff: document.getElementById("btnInlineDiff"),
     promptInput: document.getElementById("promptInput"),
+    routingModeSelect: document.getElementById("routingModeSelect"),
     autoEscalateToggle: document.getElementById("autoEscalateToggle"),
     btnSend: document.getElementById("btnSend"),
-    btnStop: document.getElementById("btnStop"),
+    previewPane: document.getElementById("previewPane"),
+    previewUrlInput: document.getElementById("previewUrlInput"),
+    btnPreviewMode: document.getElementById("btnPreviewMode"),
+    btnPreviewReload: document.getElementById("btnPreviewReload"),
+    previewFrameShell: document.getElementById("previewFrameShell"),
+    previewPlaceholder: document.getElementById("previewPlaceholder"),
+    btnLoadPreview: document.getElementById("btnLoadPreview"),
+    previewIframe: document.getElementById("previewIframe"),
+    previewStatusText: document.getElementById("previewStatusText"),
+    previewExtLink: document.getElementById("previewExtLink"),
     browseModal: document.getElementById("browseModal"),
+    cwdInput: document.getElementById("cwdInput"),
+    btnApplyCwd: document.getElementById("btnApplyCwd"),
     btnCloseBrowse: document.getElementById("btnCloseBrowse"),
     btnCancelBrowse: document.getElementById("btnCancelBrowse"),
     btnBrowseUp: document.getElementById("btnBrowseUp"),
@@ -63,7 +81,7 @@
   };
 
   // -------------------------------------------------------------------------
-  // Safe HTML & Lightweight Markdown Renderer
+  // Safe HTML & Markdown Renderer
   // -------------------------------------------------------------------------
 
   function escapeHtml(str) {
@@ -95,7 +113,7 @@
       codeBlocks.push(
         `<div class="code-block-wrap">` +
           `<div class="code-block-head"><span>${safeLang}</span>` +
-          `<button class="btn-copy-code" type="button" data-copy-idx="${idx}">Copier</button></div>` +
+          `<button class="btn-copy-code" type="button">Copy</button></div>` +
           `<pre><code>${safeCode}</code></pre></div>`
       );
       return `\u0000CODEBLOCK_${idx}\u0000`;
@@ -108,18 +126,12 @@
     for (const line of lines) {
       const trimmed = line.trim();
       if (trimmed.startsWith("\u0000CODEBLOCK_")) {
-        if (inList) {
-          html.push("</ul>");
-          inList = false;
-        }
+        if (inList) { html.push("</ul>"); inList = false; }
         html.push(trimmed);
         continue;
       }
       if (/^---+$/.test(trimmed)) {
-        if (inList) {
-          html.push("</ul>");
-          inList = false;
-        }
+        if (inList) { html.push("</ul>"); inList = false; }
         html.push("<hr />");
         continue;
       }
@@ -143,10 +155,7 @@
       }
       const li = trimmed.match(/^[-*]\s+(.*)$/);
       if (li) {
-        if (!inList) {
-          html.push("<ul>");
-          inList = true;
-        }
+        if (!inList) { html.push("<ul>"); inList = true; }
         html.push(`<li>${renderInline(li[1])}</li>`);
         continue;
       }
@@ -168,15 +177,9 @@
     return joined;
   }
 
-  function makeModelBadgeHtml(modelId, pulsing = false) {
-    const meta = MODEL_META[modelId] || { label: modelId, cls: "badge-neon" };
-    return `<span class="model-badge ${meta.cls}${pulsing ? " pulsing" : ""}"><span class="badge-dot"></span>${escapeHtml(meta.label)}</span>`;
-  }
-
-  function setTopbarActiveModel(modelId, pulsing = false) {
-    const meta = MODEL_META[modelId] || MODEL_META["gemini-4-neon"];
-    els.activeModelBadge.className = `model-badge ${meta.cls}${pulsing ? " pulsing" : ""}`;
-    els.activeModelLabel.textContent = meta.label;
+  function folderBasename(path) {
+    const parts = String(path || "").split(/[\\/]/).filter(Boolean);
+    return parts.pop() || path || "workspace";
   }
 
   function scrollToBottom() {
@@ -184,50 +187,59 @@
   }
 
   // -------------------------------------------------------------------------
-  // Status & Git Helpers
+  // Status, Project & Git
   // -------------------------------------------------------------------------
 
-  function updateGitBar(git) {
+  function updateProjectHeader(cwd, git) {
+    els.projectName.textContent = `Project: ${folderBasename(cwd)}`;
+    if (els.welcomeCwd) els.welcomeCwd.textContent = cwd;
+
     if (!git || !git.is_repo) {
-      els.gitPill.textContent = "Git : non initialisé dans ce dossier";
-      els.gitPill.className = "git-pill git-warn";
+      els.projectBranch.textContent = "branch: no git";
       els.btnGitDiff.classList.add("hidden");
+      els.gitFooterLine.classList.add("hidden");
       return;
     }
+
+    els.projectBranch.textContent = `branch: ${git.branch}`;
     if (git.dirty) {
-      els.gitPill.textContent = `Git : ${git.branch} · ${git.changed_count} modif(s)`;
-      els.gitPill.className = "git-pill git-dirty";
       els.btnGitDiff.classList.remove("hidden");
+      els.gitFooterLine.classList.remove("hidden");
+      els.gitFooterText.textContent = `${git.changed_count} git change(s) ready on ${git.branch}`;
     } else {
-      els.gitPill.textContent = `Git : ${git.branch} · propre`;
-      els.gitPill.className = "git-pill git-ok";
       els.btnGitDiff.classList.add("hidden");
+      els.gitFooterLine.classList.add("hidden");
     }
   }
 
   async function refreshStatus() {
-    els.cliAgyDot.className = "status-dot pending";
-    els.cliClaudeDot.className = "status-dot pending";
     try {
-      const url = `/api/status?cwd=${encodeURIComponent(state.cwd)}`;
-      const res = await fetch(url);
+      const res = await fetch(`/api/status?cwd=${encodeURIComponent(state.cwd)}`);
       if (!res.ok) return;
       const data = await res.json();
 
       const agy = data.clis.agy;
-      els.cliAgyDot.className = `status-dot ${agy.status}`;
       els.cliAgyDetail.textContent = agy.detail;
-      els.cliAgyDetail.title = agy.path || agy.detail;
+      els.cliAgyBar.style.width = agy.installed ? "88%" : "14%";
+      els.cliAgyBar.classList.toggle("missing", !agy.installed);
 
       const claude = data.clis.claude;
-      els.cliClaudeDot.className = `status-dot ${claude.status}`;
       els.cliClaudeDetail.textContent = claude.detail;
-      els.cliClaudeDetail.title = claude.path || claude.detail;
+      els.cliClaudeBar.style.width = claude.installed ? "84%" : "14%";
+      els.cliClaudeBar.classList.toggle("missing", !claude.installed);
 
-      updateGitBar(data.git);
-    } catch (err) {
-      els.cliAgyDetail.textContent = "Erreur de vérification";
-      els.cliClaudeDetail.textContent = "Erreur de vérification";
+      const bothReady = agy.installed && claude.installed;
+      els.connDot.className = `conn-dot ${bothReady ? "ready" : "warning"}`;
+      els.connText.textContent = bothReady ? "Connected" : "CLI check needed";
+
+      const ts = data.tailscale || { connected: false, detail: "non installé" };
+      els.tailscaleDot.className = `conn-dot ${ts.connected ? "ready" : "missing"}`;
+      els.tailscaleDetail.textContent = ts.detail;
+
+      updateProjectHeader(state.cwd, data.git);
+    } catch {
+      els.connDot.className = "conn-dot missing";
+      els.connText.textContent = "Disconnected";
     }
   }
 
@@ -247,9 +259,7 @@
       }
       state.cwd = data.cwd;
       els.cwdInput.value = data.cwd;
-      els.topbarCwd.textContent = data.cwd;
-      els.topbarCwd.title = data.cwd;
-      updateGitBar(data.git);
+      updateProjectHeader(data.cwd, data.git);
 
       if (state.conversationId) {
         await fetch(`/api/conversations/${state.conversationId}`, {
@@ -259,7 +269,8 @@
         });
         await loadConversationsList();
       }
-    } catch (err) {
+      els.browseModal.classList.add("hidden");
+    } catch {
       alert("Impossible de valider ce dossier.");
     }
   }
@@ -286,24 +297,19 @@
     for (const conv of state.conversations) {
       const item = document.createElement("div");
       item.className = `history-item${conv.id === state.conversationId ? " active" : ""}`;
-      const shortCwd = (conv.cwd || "").split(/[\\/]/).filter(Boolean).pop() || conv.cwd;
       item.innerHTML = `
-        <div class="history-item-text">
-          <div class="history-item-title">${escapeHtml(conv.title)}</div>
-          <div class="history-item-sub">${escapeHtml(shortCwd)} · ${conv.message_count} msg</div>
-        </div>
+        <span class="history-item-title">${escapeHtml(conv.title)}</span>
         <button class="history-delete" title="Supprimer">✕</button>
       `;
       item.addEventListener("click", (e) => {
         if (e.target.closest(".history-delete")) return;
         openConversation(conv.id);
+        els.sidebar.classList.remove("open");
       });
       item.querySelector(".history-delete").addEventListener("click", async (e) => {
         e.stopPropagation();
         await fetch(`/api/conversations/${conv.id}`, { method: "DELETE" });
-        if (state.conversationId === conv.id) {
-          startNewConversation();
-        }
+        if (state.conversationId === conv.id) startNewConversation();
         await loadConversationsList();
       });
       els.historyList.appendChild(item);
@@ -312,11 +318,11 @@
 
   function startNewConversation() {
     state.conversationId = null;
-    els.chatTitle.textContent = "Nouvelle conversation";
+    els.chatTitle.textContent = "Nouvelle session";
+    els.chatSubtitle.textContent = "Active session";
     els.messagesList.innerHTML = "";
     els.messagesList.appendChild(els.welcomeScreen);
     els.welcomeScreen.classList.remove("hidden");
-    setTopbarActiveModel("gemini-4-neon", false);
     renderHistoryList();
   }
 
@@ -327,9 +333,8 @@
     state.conversationId = conversation.id;
     state.cwd = conversation.cwd || state.cwd;
     els.cwdInput.value = state.cwd;
-    els.topbarCwd.textContent = state.cwd;
-    els.topbarCwd.title = state.cwd;
-    els.chatTitle.textContent = conversation.title || "Conversation";
+    els.chatTitle.textContent = conversation.title || "Session";
+    els.chatSubtitle.textContent = "Active session";
 
     els.messagesList.innerHTML = "";
     if (!conversation.messages || !conversation.messages.length) {
@@ -337,11 +342,8 @@
       els.welcomeScreen.classList.remove("hidden");
     } else {
       for (const msg of conversation.messages) {
-        if (msg.role === "user") {
-          appendUserMessage(msg.content);
-        } else {
-          appendCompletedAssistantMessage(msg);
-        }
+        if (msg.role === "user") appendUserMessage(msg.content);
+        else appendCompletedAssistantMessage(msg);
       }
       scrollToBottom();
     }
@@ -350,7 +352,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Rendering Messages & Collapsible Orchestration Plan
+  // Messages & Clean Orchestration Plan Card
   // -------------------------------------------------------------------------
 
   function hideWelcome() {
@@ -368,7 +370,7 @@
     scrollToBottom();
   }
 
-  function buildPlanElement(plan, warning = null, openByDefault = false) {
+  function buildPlanElement(plan, warning = null, openByDefault = true) {
     const details = document.createElement("details");
     details.className = "plan-details";
     if (openByDefault) details.open = true;
@@ -380,40 +382,37 @@
       <summary class="plan-summary">
         <span class="plan-summary-left">
           <span class="plan-chevron">▸</span>
-          <span>Plan d'orchestration</span>
+          <span>PLAN D'ORCHESTRATION</span>
         </span>
-        <span class="plan-summary-meta">${doneCount}/${steps.length} étape(s) · ${escapeHtml(plan.summary || "")}</span>
+        <span class="plan-summary-meta">${doneCount}/${steps.length} done</span>
       </summary>
       <div class="plan-body">
-        ${plan.reasoning ? `<div class="plan-reasoning">${escapeHtml(plan.reasoning)}</div>` : ""}
         ${warning ? `<div class="plan-warning">${escapeHtml(warning)}</div>` : ""}
-        <div class="plan-steps"></div>
       </div>
     `;
 
-    const stepsContainer = details.querySelector(".plan-steps");
-    for (const step of steps) {
-      const stepEl = document.createElement("div");
-      stepEl.className = `plan-step ${step.status || "pending"}`;
-      stepEl.dataset.stepId = String(step.id);
-      const iconMap = { pending: "○", running: "◌", done: "✓", failed: "✕", cancelled: "■" };
-      const icon = iconMap[step.status] || "○";
-      const dur = step.duration_ms != null ? `${(step.duration_ms / 1000).toFixed(1)}s` : "";
+    const body = details.querySelector(".plan-body");
+    const statusLabels = {
+      pending: "Pending",
+      running: "Active",
+      done: "Done",
+      failed: "Failed",
+      cancelled: "Stopped",
+    };
 
-      stepEl.innerHTML = `
-        <div class="plan-step-top">
-          <span class="step-state-icon">${icon}</span>
-          <span class="step-title">${step.id}. ${escapeHtml(step.title)}</span>
-          <span class="step-meta">
-            <span class="tier-pill">${escapeHtml(step.complexity)}</span>
-            ${makeModelBadgeHtml(step.model, step.status === "running")}
-            ${dur ? `<span class="step-duration">${dur}</span>` : ""}
-          </span>
-        </div>
-        ${step.rationale ? `<div class="step-rationale">${escapeHtml(step.rationale)}</div>` : ""}
-        ${step.command ? `<div class="step-cmd">$ ${escapeHtml(step.command)}</div>` : ""}
+    for (const step of steps) {
+      const idx = String(step.id).padStart(2, "0");
+      const modelName = MODEL_NAMES[step.model] || step.model_label || step.model;
+      const stLabel = statusLabels[step.status] || "Pending";
+      const dur = step.duration_ms != null ? ` · ${(step.duration_ms / 1000).toFixed(1)}s` : "";
+
+      const line = document.createElement("div");
+      line.className = `plan-step-line ${step.status || "pending"}`;
+      line.innerHTML = `
+        <span>${idx} / ${escapeHtml(modelName)} — ${escapeHtml(step.title)}</span>
+        <span class="plan-step-status">(${stLabel}${dur})</span>
       `;
-      stepsContainer.appendChild(stepEl);
+      body.appendChild(line);
     }
     return details;
   }
@@ -422,61 +421,63 @@
     hideWelcome();
     const row = document.createElement("div");
     row.className = "msg-row assistant";
-    const card = document.createElement("div");
-    card.className = "msg-assistant-card";
-
-    const header = document.createElement("div");
-    header.className = "msg-assistant-header";
-    const models = msg.models_used && msg.models_used.length ? msg.models_used : ["gemini-4-neon"];
-    header.innerHTML = models.map((m) => makeModelBadgeHtml(m, false)).join("");
-    card.appendChild(header);
+    const block = document.createElement("div");
+    block.className = "msg-assistant-block";
 
     if (msg.plan && msg.plan.steps && msg.plan.steps.length) {
-      card.appendChild(buildPlanElement(msg.plan, null, false));
+      block.appendChild(buildPlanElement(msg.plan, null, false));
     }
+
+    const models = msg.models_used && msg.models_used.length ? msg.models_used : ["gemini-4-neon"];
+    const lastModel = models[models.length - 1];
+    const head = document.createElement("div");
+    head.className = "model-heading";
+    head.textContent = MODEL_NAMES[lastModel] || lastModel;
+    block.appendChild(head);
 
     const contentEl = document.createElement("div");
     contentEl.className = "msg-content";
     contentEl.innerHTML = renderMarkdown(msg.content || "_Aucune sortie._");
-    card.appendChild(contentEl);
+    block.appendChild(contentEl);
 
-    row.appendChild(card);
+    row.appendChild(block);
     els.messagesList.appendChild(row);
   }
 
-  function createLiveAssistantCard() {
+  function createLiveAssistantBlock() {
     hideWelcome();
     const row = document.createElement("div");
     row.className = "msg-row assistant";
-    const card = document.createElement("div");
-    card.className = "msg-assistant-card";
-
-    const header = document.createElement("div");
-    header.className = "msg-assistant-header";
-    header.innerHTML = `${makeModelBadgeHtml("gemini-4-neon", true)}<span class="msg-status-text">Initialisation…</span>`;
+    const block = document.createElement("div");
+    block.className = "msg-assistant-block";
 
     const planSlot = document.createElement("div");
+    const headerBar = document.createElement("div");
+    headerBar.className = "msg-model-bar";
+    headerBar.innerHTML = `<span class="model-heading">Gemini Neon</span><span class="msg-status-note">Initialisation…</span>`;
+
     const contentEl = document.createElement("div");
     contentEl.className = "msg-content";
 
-    card.appendChild(header);
-    card.appendChild(planSlot);
-    card.appendChild(contentEl);
-    row.appendChild(card);
+    block.appendChild(planSlot);
+    block.appendChild(headerBar);
+    block.appendChild(contentEl);
+    row.appendChild(block);
     els.messagesList.appendChild(row);
     scrollToBottom();
 
-    return { card, header, planSlot, contentEl };
+    return { block, planSlot, headerBar, contentEl };
   }
 
   // -------------------------------------------------------------------------
-  // Streaming Chat Execution (SSE over fetch)
+  // SSE Streaming Chat
   // -------------------------------------------------------------------------
 
   function setStreamingUi(isStreaming) {
     state.streaming = isStreaming;
     els.btnSend.disabled = isStreaming;
-    els.btnStop.classList.toggle("hidden", !isStreaming);
+    els.btnStop.disabled = !isStreaming;
+    els.chatSubtitle.textContent = isStreaming ? "Running CLI…" : "Active session";
   }
 
   async function sendMessage() {
@@ -488,23 +489,19 @@
     autoResizeTextarea();
     appendUserMessage(message);
 
-    const live = createLiveAssistantCard();
+    const live = createLiveAssistantBlock();
     let currentPlan = null;
     let planWarning = null;
     let streamedMarkdown = "";
-    const modelsSeen = new Set();
 
     setStreamingUi(true);
-    setTopbarActiveModel("gemini-4-neon", true);
     state.abortController = new AbortController();
 
-    function refreshLiveHeader(activeModel, statusText, isDone = false) {
-      if (activeModel) modelsSeen.add(activeModel);
-      const list = Array.from(modelsSeen);
-      const badgesHtml = list
-        .map((m) => makeModelBadgeHtml(m, !isDone && m === activeModel))
-        .join("");
-      live.header.innerHTML = `${badgesHtml}<span class="msg-status-text">${escapeHtml(statusText || "")}</span>`;
+    function setLiveHeader(modelId, note = "") {
+      const label = MODEL_NAMES[modelId] || "Gemini Neon";
+      live.headerBar.innerHTML =
+        `<span class="model-heading">${escapeHtml(label)}</span>` +
+        (note ? `<span class="msg-status-note">${escapeHtml(note)}</span>` : "");
     }
 
     function rerenderLivePlan(open = true) {
@@ -547,17 +544,11 @@
         buffer = frames.pop() || "";
 
         for (const frame of frames) {
-          const dataLine = frame
-            .split("\n")
-            .find((ln) => ln.startsWith("data: "));
+          const dataLine = frame.split("\n").find((ln) => ln.startsWith("data: "));
           if (!dataLine) continue;
 
           let evt;
-          try {
-            evt = JSON.parse(dataLine.slice(6));
-          } catch {
-            continue;
-          }
+          try { evt = JSON.parse(dataLine.slice(6)); } catch { continue; }
 
           switch (evt.type) {
             case "conversation":
@@ -568,8 +559,7 @@
               break;
 
             case "status":
-              setTopbarActiveModel(evt.model || "gemini-4-neon", true);
-              refreshLiveHeader(evt.model || "gemini-4-neon", evt.message);
+              setLiveHeader(evt.model || "gemini-4-neon", evt.message);
               break;
 
             case "plan":
@@ -580,22 +570,19 @@
               break;
 
             case "step_start":
-              setTopbarActiveModel(evt.model, true);
-              refreshLiveHeader(evt.model, `Exécution étape ${evt.step_id} : ${evt.title}`);
+              setLiveHeader(evt.model, `Step ${evt.step_id}: ${evt.title}`);
               if (currentPlan) {
                 const st = currentPlan.steps.find((s) => s.id === evt.step_id);
                 if (st) {
                   st.status = "running";
                   st.model = evt.model;
-                  st.complexity = evt.complexity;
-                  st.command = evt.command;
                   if (evt.escalated) st.title = evt.title;
                 }
                 rerenderLivePlan(true);
               }
               if (currentPlan && currentPlan.steps.length > 1) {
                 if (streamedMarkdown) streamedMarkdown += "\n\n---\n\n";
-                streamedMarkdown += `### ${evt.step_id}. ${evt.title} — \`${evt.model_label}\`\n\n`;
+                streamedMarkdown += `### ${MODEL_NAMES[evt.model] || evt.model_label} — ${evt.title}\n\n`;
                 live.contentEl.innerHTML = renderMarkdown(streamedMarkdown);
               }
               scrollToBottom();
@@ -623,27 +610,27 @@
               const errEl = document.createElement("div");
               errEl.className = "msg-error";
               errEl.textContent = evt.message || "Erreur pendant l'exécution.";
-              live.card.appendChild(errEl);
-              refreshLiveHeader(null, "Erreur", true);
+              live.block.appendChild(errEl);
               scrollToBottom();
               break;
             }
 
             case "cancelled":
-              refreshLiveHeader(null, "Interrompu", true);
+              setLiveHeader("gemini-4-neon", "Stopped");
               break;
 
-            case "done":
+            case "done": {
               currentPlan = evt.plan || currentPlan;
-              rerenderLivePlan(false);
+              rerenderLivePlan(true);
               live.contentEl.innerHTML = renderMarkdown(evt.content || streamedMarkdown || "_Terminé._");
-              const lastModel = (evt.models_used && evt.models_used[evt.models_used.length - 1]) || "gemini-4-neon";
-              setTopbarActiveModel(lastModel, false);
-              refreshLiveHeader(lastModel, "Terminé", true);
-              if (evt.git) updateGitBar(evt.git);
+              const lastModel =
+                (evt.models_used && evt.models_used[evt.models_used.length - 1]) || "gemini-4-neon";
+              setLiveHeader(lastModel, "");
+              if (evt.git) updateProjectHeader(state.cwd, evt.git);
               loadConversationsList();
               scrollToBottom();
               break;
+            }
           }
         }
       }
@@ -652,32 +639,51 @@
         const errEl = document.createElement("div");
         errEl.className = "msg-error";
         errEl.textContent = err.message || "Erreur réseau.";
-        live.card.appendChild(errEl);
-        refreshLiveHeader(null, "Erreur", true);
+        live.block.appendChild(errEl);
       }
     } finally {
       setStreamingUi(false);
       state.activeRunId = null;
       state.abortController = null;
-      setTopbarActiveModel("gemini-4-neon", false);
     }
   }
 
-  async function stopCurrentRun() {
+  function stopCurrentRun() {
     if (state.activeRunId) {
       fetch(`/api/chat/cancel/${state.activeRunId}`, { method: "POST" }).catch(() => {});
     }
-    if (state.abortController) {
-      state.abortController.abort();
-    }
+    if (state.abortController) state.abortController.abort();
   }
 
   // -------------------------------------------------------------------------
-  // Folder Browser & Git Diff Modals
+  // Live Preview Pane
+  // -------------------------------------------------------------------------
+
+  function normalizePreviewUrl(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    return `http://${trimmed}`;
+  }
+
+  function loadPreviewUrl() {
+    const url = normalizePreviewUrl(els.previewUrlInput.value);
+    if (!url) return;
+    els.previewUrlInput.value = url;
+    els.previewExtLink.href = url;
+    els.previewPlaceholder.classList.add("hidden");
+    els.previewIframe.classList.remove("hidden");
+    els.previewIframe.src = url;
+    els.previewStatusText.textContent = "Live reload active";
+  }
+
+  // -------------------------------------------------------------------------
+  // Project Browser & Git Diff Modals
   // -------------------------------------------------------------------------
 
   async function openBrowseModal(targetPath) {
     els.browseModal.classList.remove("hidden");
+    els.cwdInput.value = state.cwd;
     await loadBrowseDirectory(targetPath ?? state.cwd);
   }
 
@@ -703,7 +709,7 @@
     for (const dir of data.directories) {
       const btn = document.createElement("button");
       btn.className = "browse-item";
-      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" /></svg><span>${escapeHtml(dir.name)}</span>`;
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" /></svg><span>${escapeHtml(dir.name)}</span>`;
       btn.addEventListener("click", () => loadBrowseDirectory(dir.path));
       els.browseList.appendChild(btn);
     }
@@ -742,7 +748,7 @@
 
   function autoResizeTextarea() {
     els.promptInput.style.height = "auto";
-    els.promptInput.style.height = `${Math.min(els.promptInput.scrollHeight, 200)}px`;
+    els.promptInput.style.height = `${Math.min(els.promptInput.scrollHeight, 180)}px`;
   }
 
   els.promptInput.addEventListener("input", autoResizeTextarea);
@@ -757,34 +763,41 @@
   els.btnStop.addEventListener("click", stopCurrentRun);
   els.btnNewChat.addEventListener("click", startNewConversation);
   els.btnRefreshStatus.addEventListener("click", refreshStatus);
+
+  els.btnOpenProject.addEventListener("click", () => openBrowseModal(state.cwd));
   els.btnApplyCwd.addEventListener("click", () => applyCwd(els.cwdInput.value));
   els.cwdInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") applyCwd(els.cwdInput.value);
   });
-
-  els.btnBrowseCwd.addEventListener("click", () => openBrowseModal(state.cwd));
   els.btnCloseBrowse.addEventListener("click", () => els.browseModal.classList.add("hidden"));
   els.btnCancelBrowse.addEventListener("click", () => els.browseModal.classList.add("hidden"));
   els.btnBrowseUp.addEventListener("click", () => loadBrowseDirectory(state.browseParent));
   els.btnSelectBrowse.addEventListener("click", async () => {
-    if (state.browseCurrent) {
-      await applyCwd(state.browseCurrent);
-    }
-    els.browseModal.classList.add("hidden");
+    if (state.browseCurrent) await applyCwd(state.browseCurrent);
   });
 
   els.btnGitDiff.addEventListener("click", openDiffModal);
+  els.btnInlineDiff.addEventListener("click", openDiffModal);
   els.btnCloseDiff.addEventListener("click", () => els.diffModal.classList.add("hidden"));
 
-  els.btnToggleSidebar.addEventListener("click", () => {
-    els.sidebar.classList.toggle("open");
+  els.btnToggleSidebar.addEventListener("click", () => els.sidebar.classList.toggle("open"));
+  els.btnTogglePreview.addEventListener("click", () => els.previewPane.classList.toggle("open"));
+
+  els.btnLoadPreview.addEventListener("click", loadPreviewUrl);
+  els.btnPreviewReload.addEventListener("click", loadPreviewUrl);
+  els.previewUrlInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") loadPreviewUrl();
+  });
+  els.btnPreviewMode.addEventListener("click", () => {
+    state.previewMobile = !state.previewMobile;
+    els.previewFrameShell.classList.toggle("mobile-mode", state.previewMobile);
+    els.btnPreviewMode.classList.toggle("mobile-active", state.previewMobile);
   });
 
-  // Starter prompt chips & code copy delegation
   els.messagesList.addEventListener("click", (e) => {
-    const chip = e.target.closest(".starter-chip");
-    if (chip) {
-      els.promptInput.value = chip.dataset.prompt || "";
+    const pill = e.target.closest(".starter-pill");
+    if (pill) {
+      els.promptInput.value = pill.dataset.prompt || "";
       autoResizeTextarea();
       els.promptInput.focus();
       return;
@@ -794,13 +807,13 @@
       const codeEl = copyBtn.closest(".code-block-wrap")?.querySelector("pre code");
       if (codeEl) {
         navigator.clipboard.writeText(codeEl.textContent || "");
-        copyBtn.textContent = "Copié !";
-        setTimeout(() => (copyBtn.textContent = "Copier"), 1200);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => (copyBtn.textContent = "Copy"), 1200);
       }
     }
   });
 
-  // Initial load
+  // Init
   refreshStatus();
   loadConversationsList();
 })();

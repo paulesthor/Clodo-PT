@@ -239,6 +239,34 @@ def inspect_cli(cli_name: str) -> dict[str, Any]:
     }
 
 
+def get_tailscale_info() -> dict[str, Any]:
+    """Return lightweight Tailscale connectivity & IPv4 for the sidebar status card."""
+    ts_exe = resolve_cli_executable("tailscale")
+    if not ts_exe and os.name == "nt":
+        candidate = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+        if candidate.is_file():
+            ts_exe = str(candidate)
+    if not ts_exe:
+        return {"installed": False, "connected": False, "ip": None, "detail": "non installé"}
+
+    try:
+        proc = subprocess.run(
+            build_popen_args(ts_exe, ["ip", "-4"]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            shell=False,
+        )
+        ip = (proc.stdout or "").strip().splitlines()[0].strip() if proc.stdout.strip() else None
+        if proc.returncode == 0 and ip:
+            return {"installed": True, "connected": True, "ip": ip, "detail": f"connected ({ip})"}
+        return {"installed": True, "connected": False, "ip": None, "detail": "déconnecté"}
+    except Exception:
+        return {"installed": True, "connected": False, "ip": None, "detail": "indisponible"}
+
+
 def get_git_info(cwd: str) -> dict[str, Any]:
     """Return lightweight Git metadata for safety indicators in the UI."""
     try:

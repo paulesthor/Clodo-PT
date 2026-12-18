@@ -28,6 +28,7 @@ from orchestrator import (
     Orchestrator,
     get_git_diff,
     get_git_info,
+    get_tailscale_info,
     inspect_cli,
     validate_cwd,
 )
@@ -311,11 +312,13 @@ async def api_status(cwd: Optional[str] = Query(default=None)) -> dict[str, Any]
     agy_status = await asyncio.to_thread(inspect_cli, "agy")
     claude_status = await asyncio.to_thread(inspect_cli, "claude")
     git_info = await asyncio.to_thread(get_git_info, target_cwd)
+    tailscale_info = await asyncio.to_thread(get_tailscale_info)
     return {
         "clis": {
             "agy": agy_status,
             "claude": claude_status,
         },
+        "tailscale": tailscale_info,
         "models": MODEL_PROFILES,
         "default_cwd": str(BASE_DIR),
         "git": git_info,
