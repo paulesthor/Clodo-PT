@@ -734,6 +734,47 @@ code, pre {
   margin-bottom: 4px;
 }
 
+.plan-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--cream-border);
+}
+
+.plan-review-row:last-of-type {
+  border-bottom: none;
+}
+
+.plan-review-title {
+  font-size: 13px;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+}
+
+.plan-review-select {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--cream-border-strong);
+  background: var(--cream-white);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.plan-review-actions {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--cream-border);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* Assistant Markdown Output */
 .msg-content {
   color: var(--ink);

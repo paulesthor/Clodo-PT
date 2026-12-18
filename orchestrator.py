@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
@@ -203,6 +204,15 @@ class QuotaTracker:
         if changed:
             self._save()
         return dict(self._state)
+
+    def is_limited(self, model_id: str) -> bool:
+        snap = self.snapshot()
+        return bool(snap.get(model_id, {}).get("limited"))
+
+    def reset_label(self, model_id: str) -> Optional[str]:
+        snap = self.snapshot()
+        info = snap.get(model_id) or {}
+        return info.get("reset_label") if info.get("limited") else None
 
 
 def format_attachments_context(attachments: Optional[list[dict[str, Any]]]) -> str:
@@ -519,6 +529,8 @@ def build_step_command(
     *,
     effort: Optional[str] = None,
     stream_json: bool = True,
+    resume_session_id: Optional[str] = None,
+    new_session_id: Optional[str] = None,
 ) -> tuple[list[str], str]:
     """Return (popen_args, display_command) for a step execution."""
     safe_prompt = clamp_prompt(prompt)
@@ -540,8 +552,14 @@ def build_step_command(
             "--allowedTools",
             CLAUDE_ALLOWED_TOOLS,
         ]
+        if resume_session_id:
+            raw_args.extend(["--resume", resume_session_id])
+        elif new_session_id:
+            raw_args.extend(["--session-id", new_session_id])
+
+        sess_part = f" --resume {resume_session_id[:8]}" if resume_session_id else ""
         display = (
-            f'claude -p "<prompt>" --model opus --effort {claude_effort} '
+            f'claude -p "<prompt>" --model opus --effort {claude_effort}{sess_part} '
             f'--allowedTools "{CLAUDE_ALLOWED_TOOLS}"'
         )
         return build_popen_args(claude_exe, raw_args), display
@@ -559,6 +577,8 @@ def build_step_command(
         "--print-timeout",
         f"{STEP_TIMEOUT_SEC}s",
     ]
+    if resume_session_id:
+        raw_args.extend(["--resume", resume_session_id])
     if effort and effort in ("none", "low", "medium", "high", "xhigh", "max"):
         raw_args.extend(["--effort", effort])
     if stream_json:
@@ -566,7 +586,8 @@ def build_step_command(
     raw_args.extend(["-p", safe_prompt])
 
     eff_part = f" --effort {effort}" if (effort and effort != "auto") else ""
-    display = f'agy --model {agy_model}{eff_part} --mode=accept-edits -p "<prompt>"'
+    sess_part = f" --resume {resume_session_id[:8]}" if resume_session_id else ""
+    display = f'agy --model {agy_model}{eff_part}{sess_part} --mode=accept-edits -p "<prompt>"'
     return build_popen_args(agy_exe, raw_args), display
 
 
@@ -597,6 +618,12 @@ def parse_agy_stream_line(line: str) -> dict[str, Any]:
         return {"kind": "ignore"}
 
     event_name = obj.get("event")
+    if event_name == "init":
+        conv_id = obj.get("conversation_id")
+        if isinstance(conv_id, str) and conv_id:
+            return {"kind": "init", "conversation_id": conv_id}
+        return {"kind": "ignore"}
+
     if event_name == "step_update":
         su = obj.get("step_update") or {}
         delta = su.get("text_delta")
@@ -614,6 +641,7 @@ def parse_agy_stream_line(line: str) -> dict[str, Any]:
             "kind": "result",
             "status": str(res.get("status") or ""),
             "response": str(res.get("response") or ""),
+            "conversation_id": res.get("conversation_id") or obj.get("conversation_id"),
         }
 
     return {"kind": "ignore"}
@@ -676,10 +704,15 @@ def normalize_plan(raw_plan: dict[str, Any], user_message: str) -> dict[str, Any
     for idx, step in enumerate(raw_steps, start=1):
         if not isinstance(step, dict):
             continue
+        explicit_model = str(step.get("model") or "").strip()
         complexity = str(step.get("complexity", "normal")).lower().strip()
         if complexity not in COMPLEXITY_TO_MODEL:
             complexity = "normal"
-        model_id = COMPLEXITY_TO_MODEL[complexity]
+        if explicit_model in MODEL_PROFILES:
+            model_id = explicit_model
+            complexity = MODEL_PROFILES[model_id]["complexity"]
+        else:
+            model_id = COMPLEXITY_TO_MODEL[complexity]
         profile = MODEL_PROFILES[model_id]
         normalized_steps.append(
             {
@@ -940,6 +973,7 @@ class Orchestrator:
         buffer: list[str] = []
         raw_fallback: list[str] = []
         final_result_text: Optional[str] = None
+        captured_session_id: Optional[str] = None
         exit_code = 0
         step_err: Optional[str] = None
 
@@ -948,7 +982,9 @@ class Orchestrator:
                 if is_agy_stream:
                     parsed = parse_agy_stream_line(payload)
                     pkind = parsed["kind"]
-                    if pkind == "delta":
+                    if pkind == "init" and parsed.get("conversation_id"):
+                        captured_session_id = parsed["conversation_id"]
+                    elif pkind == "delta":
                         buffer.append(parsed["text"])
                         yield {
                             "type": "token",
@@ -964,6 +1000,8 @@ class Orchestrator:
                             "message": f"Outil actif : {parsed['name']}…",
                         }
                     elif pkind == "result":
+                        if parsed.get("conversation_id"):
+                            captured_session_id = parsed["conversation_id"]
                         if parsed.get("response"):
                             final_result_text = parsed["response"]
                     elif pkind == "raw":
@@ -1005,6 +1043,7 @@ class Orchestrator:
             "text": text,
             "exit_code": exit_code,
             "error": step_err,
+            "session_id": captured_session_id,
         }
 
     async def stream_orchestration(
@@ -1017,6 +1056,10 @@ class Orchestrator:
         auto_escalate: bool = True,
         effort: str = "auto",
         attachments: Optional[list[dict[str, Any]]] = None,
+        plan_only: bool = False,
+        prebuilt_plan: Optional[dict[str, Any]] = None,
+        agy_session_id: Optional[str] = None,
+        claude_session_id: Optional[str] = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield structured SSE events for a complete orchestrated turn."""
         state = RunState(run_id=run_id)
@@ -1049,6 +1092,10 @@ class Orchestrator:
                 routing_mode=routing_mode,
                 auto_escalate=auto_escalate,
                 effort=effort,
+                plan_only=plan_only,
+                prebuilt_plan=prebuilt_plan,
+                agy_session_id=agy_session_id,
+                claude_session_id=claude_session_id,
             ):
                 yield event
 
@@ -1063,12 +1110,18 @@ class Orchestrator:
         routing_mode: str,
         auto_escalate: bool,
         effort: str = "auto",
+        plan_only: bool = False,
+        prebuilt_plan: Optional[dict[str, Any]] = None,
+        agy_session_id: Optional[str] = None,
+        claude_session_id: Optional[str] = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         agy_exe = resolve_cli_executable("agy")
         claude_exe = resolve_cli_executable("claude")
 
         models_used: list[str] = []
         step_outputs: list[dict[str, Any]] = []
+        current_agy_session = agy_session_id
+        current_claude_session = claude_session_id
         plan: dict[str, Any]
 
         try:
@@ -1079,7 +1132,6 @@ class Orchestrator:
                 "routing_mode": routing_mode,
             }
 
-            # Normalize routing mode (supports both new explicit modes & legacy aliases)
             strict_map = {
                 "strict_neon": ("normal", "gemini-4-neon", "Mode strict : Gemini 4 Neon uniquement"),
                 "neon": ("normal", "gemini-4-neon", "Mode strict : Gemini 4 Neon uniquement"),
@@ -1090,8 +1142,11 @@ class Orchestrator:
             }
             is_strict = routing_mode in strict_map
 
-            # 1. Build or construct the Orchestration Plan
-            if is_strict:
+            # 1. Build, reuse, or construct the Orchestration Plan
+            if prebuilt_plan is not None:
+                plan = normalize_plan(prebuilt_plan, user_message)
+                yield {"type": "plan", "plan": plan}
+            elif is_strict:
                 complexity, model_id, label = strict_map[routing_mode]
                 plan = normalize_plan(
                     {
@@ -1146,6 +1201,28 @@ class Orchestrator:
                     yield {"type": "cancelled", "message": "Orchestration interrompue."}
                     return
 
+                # Quota-aware pre-routing on planned steps in Auto modes
+                if self.quotas.is_limited("claude-opus-5.5") and agy_exe:
+                    reset_lbl = self.quotas.reset_label("claude-opus-5.5") or "temporaire"
+                    for st in plan["steps"]:
+                        if st["model"] == "claude-opus-5.5":
+                            st["model"] = "gemini-4-neon"
+                            st["model_label"] = "Gemini 4 Neon (quota Opus)"
+                            st["cli"] = "agy"
+                            st["pre_rerouted_high"] = True
+                            st["rationale"] = (
+                                f"Claude Opus en limite de quota ({reset_lbl}) — "
+                                "routé directement vers Gemini 4 Neon (effort high)."
+                            )
+
+                if plan_only:
+                    yield {
+                        "type": "plan_review",
+                        "plan": plan,
+                        "warning": plan_warning,
+                    }
+                    return
+
                 yield {
                     "type": "plan",
                     "plan": plan,
@@ -1175,6 +1252,15 @@ class Orchestrator:
                     )
 
                 step_effort = None if effort == "auto" else effort
+                if step.get("pre_rerouted_high") and step_effort is None:
+                    step_effort = "high"
+
+                is_agy = profile["cli"] == "agy"
+                resume_id = current_agy_session if is_agy else current_claude_session
+                new_claude_id = None
+                if not is_agy and not resume_id:
+                    new_claude_id = str(uuid.uuid4())
+
                 try:
                     cmd, display_cmd = build_step_command(
                         model_id,
@@ -1182,6 +1268,8 @@ class Orchestrator:
                         agy_exe,
                         claude_exe,
                         effort=step_effort,
+                        resume_session_id=resume_id,
+                        new_session_id=new_claude_id,
                     )
                 except RuntimeError as exc:
                     step["status"] = "failed"
@@ -1210,7 +1298,7 @@ class Orchestrator:
                 step_text = ""
                 exit_code = 0
                 step_err: Optional[str] = None
-                is_agy = profile["cli"] == "agy"
+                captured_sess: Optional[str] = None
 
                 async for ev in self._execute_cli_step(
                     step_id=step_id,
@@ -1224,8 +1312,52 @@ class Orchestrator:
                         step_text = ev["text"]
                         exit_code = ev["exit_code"]
                         step_err = ev["error"]
+                        captured_sess = ev.get("session_id")
                     else:
                         yield ev
+
+                # If resuming an expired CLI session failed (not quota), retry fresh once
+                if (
+                    resume_id
+                    and exit_code != 0
+                    and not state.cancelled
+                    and not is_quota_error(step_text or step_err or "")
+                ):
+                    if is_agy:
+                        current_agy_session = None
+                    else:
+                        current_claude_session = None
+                        new_claude_id = str(uuid.uuid4())
+                    fresh_cmd, _ = build_step_command(
+                        model_id,
+                        effective_prompt,
+                        agy_exe,
+                        claude_exe,
+                        effort=step_effort,
+                        resume_session_id=None,
+                        new_session_id=new_claude_id,
+                    )
+                    async for ev in self._execute_cli_step(
+                        step_id=step_id,
+                        model_id=model_id,
+                        cmd=fresh_cmd,
+                        cwd_path=cwd_path,
+                        state=state,
+                        is_agy_stream=is_agy,
+                    ):
+                        if ev["type"] == "_internal_step_result":
+                            step_text = ev["text"]
+                            exit_code = ev["exit_code"]
+                            step_err = ev["error"]
+                            captured_sess = ev.get("session_id")
+                        else:
+                            yield ev
+
+                if exit_code == 0:
+                    if is_agy and captured_sess:
+                        current_agy_session = captured_sess
+                    elif not is_agy:
+                        current_claude_session = resume_id or new_claude_id
 
                 duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1413,6 +1545,10 @@ class Orchestrator:
                 "models_used": models_used,
                 "git": get_git_info(str(cwd_path)),
                 "quotas": self.quotas.snapshot(),
+                "sessions": {
+                    "agy": current_agy_session,
+                    "claude": current_claude_session,
+                },
             }
         finally:
             self._active_runs.pop(run_id, None)

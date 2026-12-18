@@ -63,6 +63,8 @@
     promptInput: document.getElementById("promptInput"),
     routingModeSelect: document.getElementById("routingModeSelect"),
     effortSelect: document.getElementById("effortSelect"),
+    planOnlyToggle: document.getElementById("planOnlyToggle"),
+    planOnlyWrap: document.getElementById("planOnlyWrap"),
     autoEscalateToggle: document.getElementById("autoEscalateToggle"),
     escalateToggleWrap: document.getElementById("escalateToggleWrap"),
     escalateToggleLabel: document.getElementById("escalateToggleLabel"),
@@ -540,6 +542,55 @@
     return details;
   }
 
+  function buildPlanReviewElement(plan, warning, onExecute, onCancel) {
+    const card = document.createElement("div");
+    card.className = "plan-details";
+
+    const steps = plan.steps || [];
+    card.innerHTML = `
+      <div class="plan-summary">
+        <span class="plan-summary-left">
+          <span>PLAN D'ORCHESTRATION — À VALIDER</span>
+        </span>
+        <span class="plan-summary-meta">${steps.length} étape(s)</span>
+      </div>
+      <div class="plan-body">
+        ${warning ? `<div class="plan-warning">${escapeHtml(warning)}</div>` : ""}
+        <div class="plan-review-steps"></div>
+        <div class="plan-review-actions">
+          <button class="btn-outline btn-cancel-plan" type="button">Annuler</button>
+          <button class="btn-send btn-sm btn-exec-plan" type="button">Exécuter le plan →</button>
+        </div>
+      </div>
+    `;
+
+    const stepsBox = card.querySelector(".plan-review-steps");
+    steps.forEach((step) => {
+      const idx = String(step.id).padStart(2, "0");
+      const row = document.createElement("div");
+      row.className = "plan-review-row";
+      row.innerHTML = `
+        <span class="plan-review-title">${idx} / ${escapeHtml(step.title)}</span>
+        <select class="plan-review-select">
+          <option value="gemini-4-hydrogen"${step.model === "gemini-4-hydrogen" ? " selected" : ""}>Gemini Hydrogen</option>
+          <option value="gemini-4-neon"${step.model === "gemini-4-neon" ? " selected" : ""}>Gemini Neon</option>
+          <option value="claude-opus-5.5"${step.model === "claude-opus-5.5" ? " selected" : ""}>Claude Opus 5.5</option>
+        </select>
+      `;
+      const sel = row.querySelector("select");
+      sel.addEventListener("change", () => {
+        step.model = sel.value;
+        step.model_label = MODEL_NAMES[sel.value] || sel.value;
+        step.pre_rerouted_high = false;
+      });
+      stepsBox.appendChild(row);
+    });
+
+    card.querySelector(".btn-cancel-plan").addEventListener("click", () => onCancel(card));
+    card.querySelector(".btn-exec-plan").addEventListener("click", () => onExecute(plan));
+    return card;
+  }
+
   function appendCompletedAssistantMessage(msg) {
     hideWelcome();
     const row = document.createElement("div");
@@ -616,20 +667,7 @@
     }
   }
 
-  async function sendMessage() {
-    if (state.streaming) return;
-    const message = els.promptInput.value.trim();
-    const attachmentsToSend = [...state.pendingAttachments];
-    if (!message && !attachmentsToSend.length) return;
-    const effectiveMsg = message || "Analyse la ou les pièces jointes fournies.";
-
-    els.promptInput.value = "";
-    state.pendingAttachments = [];
-    renderPendingAttachments();
-    autoResizeTextarea();
-    appendUserMessage(effectiveMsg, attachmentsToSend);
-
-    const live = createLiveAssistantBlock();
+  async function consumeSseStream(endpoint, bodyPayload, live) {
     let currentPlan = null;
     let planWarning = null;
     let streamedMarkdown = "";
@@ -653,19 +691,11 @@
     }
 
     try {
-      const res = await fetch("/api/chat/stream", {
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: state.abortController.signal,
-        body: JSON.stringify({
-          conversation_id: state.conversationId,
-          message: effectiveMsg,
-          cwd: state.cwd,
-          routing_mode: els.routingModeSelect.value,
-          effort: els.effortSelect.value,
-          auto_escalate: els.autoEscalateToggle.checked,
-          attachments: attachmentsToSend,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
 
       if (!res.ok) {
@@ -703,6 +733,40 @@
             case "status":
               setLiveHeader(evt.model || "gemini-4-neon", evt.message);
               break;
+
+            case "plan_review": {
+              currentPlan = evt.plan;
+              planWarning = evt.warning || null;
+              setLiveHeader("gemini-4-hydrogen", "En attente de validation du plan");
+              live.planSlot.innerHTML = "";
+              live.planSlot.appendChild(
+                buildPlanReviewElement(
+                  currentPlan,
+                  planWarning,
+                  (approvedPlan) => {
+                    live.planSlot.innerHTML = "";
+                    consumeSseStream(
+                      "/api/chat/execute_plan",
+                      {
+                        conversation_id: state.conversationId,
+                        cwd: state.cwd,
+                        plan: approvedPlan,
+                        routing_mode: els.routingModeSelect.value,
+                        effort: els.effortSelect.value,
+                        auto_escalate: els.autoEscalateToggle.checked,
+                      },
+                      live
+                    );
+                  },
+                  () => {
+                    live.planSlot.innerHTML = "";
+                    setLiveHeader("gemini-4-hydrogen", "Plan annulé");
+                  }
+                )
+              );
+              scrollToBottom();
+              break;
+            }
 
             case "plan":
               currentPlan = evt.plan;
@@ -802,6 +866,37 @@
       state.activeRunId = null;
       state.abortController = null;
     }
+  }
+
+  async function sendMessage() {
+    if (state.streaming) return;
+    const message = els.promptInput.value.trim();
+    const attachmentsToSend = [...state.pendingAttachments];
+    if (!message && !attachmentsToSend.length) return;
+    const effectiveMsg = message || "Analyse la ou les pièces jointes fournies.";
+
+    els.promptInput.value = "";
+    state.pendingAttachments = [];
+    renderPendingAttachments();
+    autoResizeTextarea();
+    appendUserMessage(effectiveMsg, attachmentsToSend);
+
+    const live = createLiveAssistantBlock();
+    const isStrict = els.routingModeSelect.value.startsWith("strict_");
+    await consumeSseStream(
+      "/api/chat/stream",
+      {
+        conversation_id: state.conversationId,
+        message: effectiveMsg,
+        cwd: state.cwd,
+        routing_mode: els.routingModeSelect.value,
+        effort: els.effortSelect.value,
+        auto_escalate: els.autoEscalateToggle.checked,
+        plan_only: !isStrict && els.planOnlyToggle.checked,
+        attachments: attachmentsToSend,
+      },
+      live
+    );
   }
 
   function stopCurrentRun() {
@@ -969,6 +1064,8 @@
     els.escalateToggleLabel.textContent = isStrict
       ? "Strict : 1 seul modèle"
       : "Auto-escalade Opus";
+    els.planOnlyToggle.disabled = isStrict;
+    els.planOnlyWrap.classList.toggle("disabled", isStrict);
   }
 
   // Persist user preferences in localStorage

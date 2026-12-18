@@ -92,12 +92,34 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("Read,Edit,Write,Bash", opus_cmd)
 
         neon_low, _ = o.build_step_command(
-            "gemini-4-neon", "quick edit", r"C:\bin\agy.exe", r"C:\bin\claude.exe", effort="low"
+            "gemini-4-neon",
+            "quick edit",
+            r"C:\bin\agy.exe",
+            r"C:\bin\claude.exe",
+            effort="low",
+            resume_session_id="abc-123",
         )
         self.assertIn("--effort", neon_low)
         self.assertIn("low", neon_low)
+        self.assertIn("--resume", neon_low)
+        self.assertIn("abc-123", neon_low)
+
+        claude_new, _ = o.build_step_command(
+            "claude-opus-5.5",
+            "first turn",
+            r"C:\bin\agy.exe",
+            r"C:\bin\claude.exe",
+            new_session_id="11111111-2222-3333-4444-555555555555",
+        )
+        self.assertIn("--session-id", claude_new)
+        self.assertIn("11111111-2222-3333-4444-555555555555", claude_new)
 
     def test_parse_agy_stream_json_events(self) -> None:
+        init_ev = o.parse_agy_stream_line(
+            json.dumps({"event": "init", "conversation_id": "conv-xyz"})
+        )
+        self.assertEqual(init_ev, {"kind": "init", "conversation_id": "conv-xyz"})
+
         delta = o.parse_agy_stream_line(
             json.dumps(
                 {
@@ -119,9 +141,11 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(tool, {"kind": "tool", "name": "command"})
 
         res = o.parse_agy_stream_line(
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK"}})
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK", "conversation_id": "conv-xyz"}})
         )
-        self.assertEqual(res, {"kind": "result", "status": "SUCCESS", "response": "OK"})
+        self.assertEqual(res["kind"], "result")
+        self.assertEqual(res["response"], "OK")
+        self.assertEqual(res["conversation_id"], "conv-xyz")
 
     def test_quota_error_detection(self) -> None:
         self.assertTrue(o.is_quota_error("You've hit your 5-hour limit · resets 12:50am (Europe/Paris)"))
@@ -208,6 +232,10 @@ class SQLiteAndApiTests(unittest.TestCase):
                 self.assertIsNotNone(loaded)
                 self.assertEqual(loaded["title"], "Test message")
                 self.assertEqual(len(loaded["messages"]), 2)
+                await db.update_sessions(conv["id"], agy_session_id="agy-1", claude_session_id="cl-2")
+                reloaded = db.get(conv["id"])
+                self.assertEqual(reloaded["agy_session_id"], "agy-1")
+                self.assertEqual(reloaded["claude_session_id"], "cl-2")
                 self.assertTrue(await db.delete(conv["id"]))
                 self.assertIsNone(db.get(conv["id"]))
 

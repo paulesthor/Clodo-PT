@@ -90,6 +90,8 @@ class SQLiteConversationStore:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     cwd TEXT NOT NULL,
+                    agy_session_id TEXT,
+                    claude_session_id TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -115,6 +117,14 @@ class SQLiteConversationStore:
             }
             if "attachments_json" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT;")
+            conv_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
+            }
+            if "agy_session_id" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN agy_session_id TEXT;")
+            if "claude_session_id" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN claude_session_id TEXT;")
 
     def list_summaries(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -133,7 +143,10 @@ class SQLiteConversationStore:
     def get(self, conv_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
             conv_row = conn.execute(
-                "SELECT id, title, cwd, created_at, updated_at FROM conversations WHERE id = ?",
+                """
+                SELECT id, title, cwd, agy_session_id, claude_session_id, created_at, updated_at
+                FROM conversations WHERE id = ?
+                """,
                 (conv_id,),
             ).fetchone()
             if not conv_row:
@@ -271,6 +284,25 @@ class SQLiteConversationStore:
                     (new_title, now, conv_id),
                 )
 
+    async def update_sessions(
+        self,
+        conv_id: str,
+        *,
+        agy_session_id: Optional[str] = None,
+        claude_session_id: Optional[str] = None,
+    ) -> None:
+        async with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET agy_session_id = COALESCE(?, agy_session_id),
+                        claude_session_id = COALESCE(?, claude_session_id)
+                    WHERE id = ?
+                    """,
+                    (agy_session_id, claude_session_id, conv_id),
+                )
+
     async def delete(self, conv_id: str) -> bool:
         async with self._lock:
             with self._connect() as conn:
@@ -319,7 +351,23 @@ class ChatStreamRequest(BaseModel):
         pattern="^(auto|low|medium|high|max)$",
     )
     auto_escalate: bool = True
+    plan_only: bool = False
     attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExecutePlanRequest(BaseModel):
+    conversation_id: str
+    cwd: str = Field(default_factory=lambda: str(BASE_DIR))
+    plan: dict[str, Any]
+    routing_mode: str = Field(
+        default="auto_fast",
+        pattern="^(auto|auto_fast|auto_neon|neon|hydrogen|opus|strict_neon|strict_hydrogen|strict_opus)$",
+    )
+    effort: str = Field(
+        default="auto",
+        pattern="^(auto|low|medium|high|max)$",
+    )
+    auto_escalate: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +658,9 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
                 auto_escalate=payload.auto_escalate,
                 effort=payload.effort,
                 attachments=verified_attachments,
+                plan_only=payload.plan_only,
+                agy_session_id=conv.get("agy_session_id"),
+                claude_session_id=conv.get("claude_session_id"),
             ):
                 if event.get("type") == "done":
                     assistant_msg = {
@@ -621,6 +672,84 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
                         "timestamp": time.time(),
                     }
                     await store.append_message(conv_id, assistant_msg)
+                    sess = event.get("sessions") or {}
+                    if sess.get("agy") or sess.get("claude"):
+                        await store.update_sessions(
+                            conv_id,
+                            agy_session_id=sess.get("agy"),
+                            claude_session_id=sess.get("claude"),
+                        )
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except asyncio.CancelledError:
+            orchestrator.cancel_run(run_id)
+            raise
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/chat/execute_plan")
+async def execute_plan_stream(payload: ExecutePlanRequest) -> StreamingResponse:
+    """Execute a user-approved/edited orchestration plan."""
+    try:
+        resolved_cwd = str(validate_cwd(payload.cwd))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    conv = store.get(payload.conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation introuvable")
+
+    conv_id = conv["id"]
+    history_snapshot = list(conv.get("messages", []))
+    run_id = uuid.uuid4().hex[:12]
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        init_event = {
+            "type": "conversation",
+            "conversation_id": conv_id,
+            "title": conv["title"],
+            "run_id": run_id,
+        }
+        yield f"data: {json.dumps(init_event, ensure_ascii=False)}\n\n"
+
+        try:
+            async for event in orchestrator.stream_orchestration(
+                run_id=run_id,
+                user_message="",
+                cwd=resolved_cwd,
+                history=history_snapshot,
+                routing_mode=payload.routing_mode,
+                auto_escalate=payload.auto_escalate,
+                effort=payload.effort,
+                prebuilt_plan=payload.plan,
+                agy_session_id=conv.get("agy_session_id"),
+                claude_session_id=conv.get("claude_session_id"),
+            ):
+                if event.get("type") == "done":
+                    assistant_msg = {
+                        "id": uuid.uuid4().hex[:10],
+                        "role": "assistant",
+                        "content": event.get("content", ""),
+                        "plan": event.get("plan"),
+                        "models_used": event.get("models_used", []),
+                        "timestamp": time.time(),
+                    }
+                    await store.append_message(conv_id, assistant_msg)
+                    sess = event.get("sessions") or {}
+                    if sess.get("agy") or sess.get("claude"):
+                        await store.update_sessions(
+                            conv_id,
+                            agy_session_id=sess.get("agy"),
+                            claude_session_id=sess.get("claude"),
+                        )
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
             orchestrator.cancel_run(run_id)
