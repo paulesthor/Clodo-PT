@@ -22,6 +22,8 @@
     previewLoaded: false,
     timerInterval: null,
     runStartTs: 0,
+    pendingAttachments: [],
+    lastClis: null,
   };
 
   const els = {
@@ -54,6 +56,10 @@
     gitFooterLine: document.getElementById("gitFooterLine"),
     gitFooterText: document.getElementById("gitFooterText"),
     btnInlineDiff: document.getElementById("btnInlineDiff"),
+    composerCard: document.getElementById("composerCard"),
+    attachmentsBar: document.getElementById("attachmentsBar"),
+    fileInput: document.getElementById("fileInput"),
+    btnAttachFile: document.getElementById("btnAttachFile"),
     promptInput: document.getElementById("promptInput"),
     routingModeSelect: document.getElementById("routingModeSelect"),
     autoEscalateToggle: document.getElementById("autoEscalateToggle"),
@@ -215,6 +221,49 @@
     }
   }
 
+  function applyQuotaDisplay(clis, quotas) {
+    if (!clis) return;
+    const q = quotas || {};
+
+    const agy = clis.agy;
+    const neonQ = q["gemini-4-neon"];
+    if (!agy.installed) {
+      els.cliAgyDetail.textContent = agy.detail;
+      els.cliAgyDetail.classList.remove("limited");
+      els.cliAgyBar.style.width = "14%";
+      els.cliAgyBar.className = "meter-fill missing";
+    } else if (neonQ && neonQ.limited) {
+      els.cliAgyDetail.textContent = `Limite · ${neonQ.reset_label || "temporaire"}`;
+      els.cliAgyDetail.classList.add("limited");
+      els.cliAgyBar.style.width = "15%";
+      els.cliAgyBar.className = "meter-fill limited";
+    } else {
+      els.cliAgyDetail.textContent = agy.detail;
+      els.cliAgyDetail.classList.remove("limited");
+      els.cliAgyBar.style.width = "88%";
+      els.cliAgyBar.className = "meter-fill";
+    }
+
+    const claude = clis.claude;
+    const opusQ = q["claude-opus-5.5"];
+    if (!claude.installed) {
+      els.cliClaudeDetail.textContent = claude.detail;
+      els.cliClaudeDetail.classList.remove("limited");
+      els.cliClaudeBar.style.width = "14%";
+      els.cliClaudeBar.className = "meter-fill missing";
+    } else if (opusQ && opusQ.limited) {
+      els.cliClaudeDetail.textContent = `Limite · ${opusQ.reset_label || "temporaire"}`;
+      els.cliClaudeDetail.classList.add("limited");
+      els.cliClaudeBar.style.width = "12%";
+      els.cliClaudeBar.className = "meter-fill limited";
+    } else {
+      els.cliClaudeDetail.textContent = claude.detail;
+      els.cliClaudeDetail.classList.remove("limited");
+      els.cliClaudeBar.style.width = "84%";
+      els.cliClaudeBar.className = "meter-fill";
+    }
+  }
+
   async function refreshStatus(forceRefresh = false) {
     try {
       const qs = `cwd=${encodeURIComponent(state.cwd)}${forceRefresh ? "&refresh=1" : ""}`;
@@ -222,17 +271,10 @@
       if (!res.ok) return;
       const data = await res.json();
 
-      const agy = data.clis.agy;
-      els.cliAgyDetail.textContent = agy.detail;
-      els.cliAgyBar.style.width = agy.installed ? "88%" : "14%";
-      els.cliAgyBar.classList.toggle("missing", !agy.installed);
+      state.lastClis = data.clis;
+      applyQuotaDisplay(data.clis, data.quotas);
 
-      const claude = data.clis.claude;
-      els.cliClaudeDetail.textContent = claude.detail;
-      els.cliClaudeBar.style.width = claude.installed ? "84%" : "14%";
-      els.cliClaudeBar.classList.toggle("missing", !claude.installed);
-
-      const bothReady = agy.installed && claude.installed;
+      const bothReady = data.clis.agy.installed && data.clis.claude.installed;
       els.connDot.className = `conn-dot ${bothReady ? "ready" : "warning"}`;
       els.connText.textContent = bothReady ? "Connected" : "CLI check needed";
 
@@ -346,7 +388,7 @@
       els.welcomeScreen.classList.remove("hidden");
     } else {
       for (const msg of conversation.messages) {
-        if (msg.role === "user") appendUserMessage(msg.content);
+        if (msg.role === "user") appendUserMessage(msg.content, msg.attachments || []);
         else appendCompletedAssistantMessage(msg);
       }
       scrollToBottom();
@@ -365,13 +407,87 @@
     }
   }
 
-  function appendUserMessage(content) {
+  function appendUserMessage(content, attachments = []) {
     hideWelcome();
     const row = document.createElement("div");
     row.className = "msg-row user";
-    row.innerHTML = `<div class="msg-user-bubble">${escapeHtml(content)}</div>`;
+    let attHtml = "";
+    if (attachments && attachments.length) {
+      const items = attachments
+        .map((att) => {
+          const isImg = (att.mime_type || "").startsWith("image/");
+          if (isImg && att.url) {
+            return `<a href="${escapeHtml(att.url)}" target="_blank" rel="noopener"><img class="msg-att-img" src="${escapeHtml(att.url)}" alt="${escapeHtml(att.name)}" /></a>`;
+          }
+          return `<a class="msg-att-file" href="${escapeHtml(att.url || "#")}" target="_blank" rel="noopener">📎 ${escapeHtml(att.name || "fichier")}</a>`;
+        })
+        .join("");
+      attHtml = `<div class="msg-attachments">${items}</div>`;
+    }
+    row.innerHTML = `<div class="msg-user-bubble">${attHtml}${escapeHtml(content)}</div>`;
     els.messagesList.appendChild(row);
     scrollToBottom();
+  }
+
+  // -------------------------------------------------------------------------
+  // File & Image Attachments
+  // -------------------------------------------------------------------------
+
+  function renderPendingAttachments() {
+    if (!state.pendingAttachments.length) {
+      els.attachmentsBar.innerHTML = "";
+      els.attachmentsBar.classList.add("hidden");
+      return;
+    }
+    els.attachmentsBar.classList.remove("hidden");
+    els.attachmentsBar.innerHTML = "";
+    for (const att of state.pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "att-chip";
+      const isImg = (att.mime_type || "").startsWith("image/");
+      chip.innerHTML =
+        (isImg && att.url ? `<img class="att-thumb" src="${escapeHtml(att.url)}" alt="" />` : `<span>📎</span>`) +
+        `<span class="att-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>` +
+        `<button class="att-remove" type="button" title="Retirer">✕</button>`;
+      chip.querySelector(".att-remove").addEventListener("click", () => {
+        state.pendingAttachments = state.pendingAttachments.filter((a) => a.id !== att.id);
+        renderPendingAttachments();
+      });
+      els.attachmentsBar.appendChild(chip);
+    }
+  }
+
+  async function uploadFiles(fileList) {
+    for (const file of Array.from(fileList || [])) {
+      if (state.pendingAttachments.length >= 6) break;
+      if (file.size > 15 * 1024 * 1024) {
+        alert(`Fichier trop volumineux (> 15 Mo) : ${file.name}`);
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Lecture du fichier impossible."));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name || "capture.png",
+          content_base64: dataUrl,
+          mime_type: file.type || "application/octet-stream",
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || "Erreur d'upload.");
+        continue;
+      }
+      const { attachment } = await res.json();
+      state.pendingAttachments.push(attachment);
+      renderPendingAttachments();
+    }
   }
 
   function buildPlanElement(plan, warning = null, openByDefault = true) {
@@ -500,11 +616,15 @@
   async function sendMessage() {
     if (state.streaming) return;
     const message = els.promptInput.value.trim();
-    if (!message) return;
+    const attachmentsToSend = [...state.pendingAttachments];
+    if (!message && !attachmentsToSend.length) return;
+    const effectiveMsg = message || "Analyse la ou les pièces jointes fournies.";
 
     els.promptInput.value = "";
+    state.pendingAttachments = [];
+    renderPendingAttachments();
     autoResizeTextarea();
-    appendUserMessage(message);
+    appendUserMessage(effectiveMsg, attachmentsToSend);
 
     const live = createLiveAssistantBlock();
     let currentPlan = null;
@@ -536,10 +656,11 @@
         signal: state.abortController.signal,
         body: JSON.stringify({
           conversation_id: state.conversationId,
-          message,
+          message: effectiveMsg,
           cwd: state.cwd,
           routing_mode: els.routingModeSelect.value,
           auto_escalate: els.autoEscalateToggle.checked,
+          attachments: attachmentsToSend,
         }),
       });
 
@@ -636,6 +757,12 @@
               setLiveHeader("gemini-4-neon", "Stopped");
               break;
 
+            case "quota_update":
+              if (evt.quotas && state.lastClis) {
+                applyQuotaDisplay(state.lastClis, evt.quotas);
+              }
+              break;
+
             case "done": {
               currentPlan = evt.plan || currentPlan;
               rerenderLivePlan(true);
@@ -643,6 +770,9 @@
               const lastModel =
                 (evt.models_used && evt.models_used[evt.models_used.length - 1]) || "gemini-4-neon";
               setLiveHeader(lastModel, "");
+              if (evt.quotas && state.lastClis) {
+                applyQuotaDisplay(state.lastClis, evt.quotas);
+              }
               if (evt.git) {
                 updateProjectHeader(state.cwd, evt.git);
                 if (state.previewLoaded && evt.git.dirty) {
@@ -793,6 +923,39 @@
   els.btnStop.addEventListener("click", stopCurrentRun);
   els.btnNewChat.addEventListener("click", startNewConversation);
   els.btnRefreshStatus.addEventListener("click", () => refreshStatus(true));
+
+  // File attach, paste image (Ctrl+V), and drag-and-drop
+  els.btnAttachFile.addEventListener("click", () => els.fileInput.click());
+  els.fileInput.addEventListener("change", () => {
+    if (els.fileInput.files && els.fileInput.files.length) {
+      uploadFiles(els.fileInput.files);
+      els.fileInput.value = "";
+    }
+  });
+  els.promptInput.addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) uploadFiles(files);
+  });
+  els.composerCard.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    els.composerCard.classList.add("drag-over");
+  });
+  els.composerCard.addEventListener("dragleave", () => {
+    els.composerCard.classList.remove("drag-over");
+  });
+  els.composerCard.addEventListener("drop", (e) => {
+    e.preventDefault();
+    els.composerCard.classList.remove("drag-over");
+    if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files);
+  });
 
   // Persist user preferences in localStorage
   try {

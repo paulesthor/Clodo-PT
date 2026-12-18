@@ -159,14 +159,22 @@
           <span id="gitFooterText"></span>
           <button class="inline-link" id="btnInlineDiff" type="button">Inspect diff</button>
         </div>
-        <div class="composer-card">
+        <div class="composer-card" id="composerCard">
+          <div class="attachments-bar hidden" id="attachmentsBar"></div>
           <textarea
             id="promptInput"
             rows="1"
-            placeholder="Type a request, prompt, or describe a task..."
+            placeholder="Type a request, prompt, or attach a file..."
           ></textarea>
+          <input type="file" id="fileInput" class="hidden" multiple accept="image/*,.txt,.md,.py,.js,.ts,.json,.html,.css,.csv,.pdf,.log,.yml,.yaml,.sh" />
           <div class="composer-bar">
             <div class="composer-controls">
+              <button class="pill-btn" id="btnAttachFile" type="button" title="Joindre une image ou un fichier (ou Ctrl+V)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Attach file</span>
+              </button>
               <select id="routingModeSelect" class="pill-select" title="Mode de routage">
                 <option value="auto" selected>Model: Auto (Neon/Opus)</option>
                 <option value="neon">Model: Gemini Neon</option>

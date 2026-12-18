@@ -115,6 +115,25 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(o.is_quota_error("You've hit your 5-hour limit · resets 12:50am (Europe/Paris)"))
         self.assertTrue(o.is_quota_error("Error 429: Rate limit exceeded"))
         self.assertFalse(o.is_quota_error("SyntaxError: invalid syntax"))
+        self.assertIn("12:50am", o.extract_quota_reset_label("You've hit your 5-hour limit · resets 12:50am (Europe/Paris)"))
+
+    def test_quota_tracker_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qfile = Path(tmp) / "quota.json"
+            qt = o.QuotaTracker(qfile)
+            qt.record_limit("claude-opus-5.5", "You've hit your 5-hour limit · resets 12:50am (Europe/Paris)")
+            snap = o.QuotaTracker(qfile).snapshot()
+            self.assertTrue(snap["claude-opus-5.5"]["limited"])
+            self.assertIn("12:50am", snap["claude-opus-5.5"]["reset_label"])
+            qt.record_ok("claude-opus-5.5")
+            self.assertFalse(qt.snapshot()["claude-opus-5.5"]["limited"])
+
+    def test_format_attachments_context(self) -> None:
+        ctx = o.format_attachments_context(
+            [{"name": "bug.png", "path": r"C:\data\uploads\abc_bug.png", "mime_type": "image/png"}]
+        )
+        self.assertIn("bug.png", ctx)
+        self.assertIn(r"C:\data\uploads\abc_bug.png", ctx)
 
     def test_clamp_prompt_enforces_limit(self) -> None:
         huge = "A" * 10000
@@ -206,6 +225,28 @@ class SQLiteAndApiTests(unittest.TestCase):
             code, diff_raw = await _asgi_request("GET", "/api/git/diff", f"cwd={os.getcwd()}")
             self.assertEqual(code, 200)
             self.assertTrue(json.loads(diff_raw)["ok"])
+
+            # Upload & fetch attachment roundtrip
+            import base64
+            payload = json.dumps(
+                {
+                    "filename": "note.txt",
+                    "content_base64": base64.b64encode(b"hello attachment").decode("ascii"),
+                    "mime_type": "text/plain",
+                }
+            ).encode("utf-8")
+            code, up_raw = await _asgi_request("POST", "/api/upload", body=payload)
+            self.assertEqual(code, 200)
+            att = json.loads(up_raw)["attachment"]
+            self.assertEqual(att["name"], "note.txt")
+            code, fetched = await _asgi_request("GET", att["url"])
+            self.assertEqual(code, 200)
+            self.assertEqual(fetched, "hello attachment")
+            # Clean up test file
+            try:
+                os.unlink(att["path"])
+            except OSError:
+                pass
 
         asyncio.run(_check())
 

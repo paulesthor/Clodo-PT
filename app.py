@@ -7,8 +7,10 @@ Designed to run both locally on Windows and 24/7 on a 1 GB RAM Linux VM
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import re
 import sqlite3
 import string
 import time
@@ -18,7 +20,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Iterator, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -35,13 +37,17 @@ from orchestrator import (
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
+UPLOADS_DIR = DATA_DIR / "uploads"
 DB_FILE = DATA_DIR / "clodo_pt.db"
+QUOTA_FILE = DATA_DIR / "quota_state.json"
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-app = FastAPI(title="Clodo PT", version="1.1.0")
+app = FastAPI(title="Clodo PT", version="1.2.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-orchestrator = Orchestrator()
+orchestrator = Orchestrator(quota_state_path=QUOTA_FILE)
 
 # 30-second cache for CLI & Tailscale inspection (avoids spawning binaries on every click)
 _STATUS_CACHE_TTL = 30.0
@@ -94,6 +100,7 @@ class SQLiteConversationStore:
                     content TEXT NOT NULL,
                     plan_json TEXT,
                     models_json TEXT,
+                    attachments_json TEXT,
                     timestamp REAL NOT NULL,
                     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
@@ -101,6 +108,13 @@ class SQLiteConversationStore:
                     ON messages(conversation_id, timestamp);
                 """
             )
+            # Safe migration for existing SQLite databases created before attachments support
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "attachments_json" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT;")
 
     def list_summaries(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -126,7 +140,7 @@ class SQLiteConversationStore:
                 return None
             msg_rows = conn.execute(
                 """
-                SELECT id, role, content, plan_json, models_json, timestamp
+                SELECT id, role, content, plan_json, models_json, attachments_json, timestamp
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY timestamp ASC, rowid ASC
@@ -152,6 +166,11 @@ class SQLiteConversationStore:
                     item["models_used"] = json.loads(row["models_json"])
                 except json.JSONDecodeError:
                     item["models_used"] = []
+            if row["attachments_json"]:
+                try:
+                    item["attachments"] = json.loads(row["attachments_json"])
+                except json.JSONDecodeError:
+                    item["attachments"] = []
             messages.append(item)
 
         conv = dict(conv_row)
@@ -213,6 +232,11 @@ class SQLiteConversationStore:
                 if message.get("models_used") is not None
                 else None
             )
+            attachments_json = (
+                json.dumps(message["attachments"], ensure_ascii=False)
+                if message.get("attachments")
+                else None
+            )
             with self._connect() as conn:
                 row = conn.execute(
                     "SELECT title FROM conversations WHERE id = ?", (conv_id,)
@@ -221,8 +245,8 @@ class SQLiteConversationStore:
                     return
                 conn.execute(
                     """
-                    INSERT INTO messages (id, conversation_id, role, content, plan_json, models_json, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO messages (id, conversation_id, role, content, plan_json, models_json, attachments_json, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         message["id"],
@@ -231,6 +255,7 @@ class SQLiteConversationStore:
                         message["content"],
                         plan_json,
                         models_json,
+                        attachments_json,
                         now,
                     ),
                 )
@@ -275,12 +300,19 @@ class ValidateCwdRequest(BaseModel):
     cwd: str
 
 
+class UploadFileRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_base64: str = Field(..., min_length=1)
+    mime_type: str = "application/octet-stream"
+
+
 class ChatStreamRequest(BaseModel):
     conversation_id: Optional[str] = None
     message: str = Field(..., min_length=1)
     cwd: str = Field(default_factory=lambda: str(BASE_DIR))
     routing_mode: str = Field(default="auto", pattern="^(auto|neon|hydrogen|opus)$")
     auto_escalate: bool = True
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -329,11 +361,62 @@ async def api_status(
     return {
         "clis": _status_cache["clis"],
         "tailscale": _status_cache["tailscale"],
+        "quotas": orchestrator.quotas.snapshot(),
         "models": MODEL_PROFILES,
         "default_cwd": str(BASE_DIR),
         "git": git_info,
         "busy": orchestrator.is_busy,
     }
+
+
+# ---------------------------------------------------------------------------
+# Routes — File & Image Attachments
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/upload")
+async def api_upload(payload: UploadFileRequest) -> dict[str, Any]:
+    raw_b64 = payload.content_base64
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Contenu base64 invalide.") from exc
+
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Fichier trop volumineux (max 15 Mo).")
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    att_id = uuid.uuid4().hex[:10]
+    clean_name = SAFE_FILENAME_RE.sub("_", Path(payload.filename).name).strip("._") or "file"
+    stored_name = f"{att_id}_{clean_name}"
+    dest = (UPLOADS_DIR / stored_name).resolve()
+    if dest.parent != UPLOADS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
+
+    dest.write_bytes(data)
+    return {
+        "attachment": {
+            "id": att_id,
+            "name": Path(payload.filename).name,
+            "stored_name": stored_name,
+            "path": str(dest),
+            "url": f"/api/uploads/{stored_name}",
+            "mime_type": payload.mime_type,
+            "size": len(data),
+        }
+    }
+
+
+@app.get("/api/uploads/{stored_name}")
+async def api_get_upload(stored_name: str) -> FileResponse:
+    if "/" in stored_name or "\\" in stored_name or ".." in stored_name:
+        raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
+    target = (UPLOADS_DIR / stored_name).resolve()
+    if not target.is_file() or target.parent != UPLOADS_DIR.resolve():
+        raise HTTPException(status_code=404, detail="Pièce jointe introuvable.")
+    return FileResponse(path=str(target))
 
 
 @app.post("/api/cwd/validate")
@@ -468,10 +551,32 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
     conv_id = conv["id"]
     history_snapshot = list(conv.get("messages", []))
 
+    # Validate attachments stay strictly inside UPLOADS_DIR
+    verified_attachments: list[dict[str, Any]] = []
+    uploads_root = UPLOADS_DIR.resolve()
+    for att in payload.attachments[:6]:
+        stored = str(att.get("stored_name") or "")
+        if not stored or "/" in stored or "\\" in stored or ".." in stored:
+            continue
+        fpath = (UPLOADS_DIR / stored).resolve()
+        if fpath.is_file() and fpath.parent == uploads_root:
+            verified_attachments.append(
+                {
+                    "id": str(att.get("id") or stored[:10]),
+                    "name": str(att.get("name") or stored),
+                    "stored_name": stored,
+                    "path": str(fpath),
+                    "url": f"/api/uploads/{stored}",
+                    "mime_type": str(att.get("mime_type") or "application/octet-stream"),
+                    "size": int(att.get("size") or fpath.stat().st_size),
+                }
+            )
+
     user_msg = {
         "id": uuid.uuid4().hex[:10],
         "role": "user",
         "content": payload.message,
+        "attachments": verified_attachments,
         "timestamp": time.time(),
     }
     await store.append_message(conv_id, user_msg)
@@ -496,6 +601,7 @@ async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:
                 history=history_snapshot,
                 routing_mode=payload.routing_mode,
                 auto_escalate=payload.auto_escalate,
+                attachments=verified_attachments,
             ):
                 if event.get("type") == "done":
                     assistant_msg = {

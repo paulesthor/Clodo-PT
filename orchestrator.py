@@ -114,6 +114,10 @@ QUOTA_ERROR_RE = re.compile(
     r"(5-hour limit|rate limit|quota exceeded|usage limit|too many requests|resets \d{1,2}:\d{2})",
     re.IGNORECASE,
 )
+QUOTA_RESET_RE = re.compile(
+    r"(resets?\s+[^\n\r\.]{3,45})",
+    re.IGNORECASE,
+)
 
 CLAUDE_ALLOWED_TOOLS = "Read,Edit,Write,Bash"
 MAX_CMD_PROMPT_CHARS = 6500
@@ -128,6 +132,93 @@ def strip_ansi(text: str) -> str:
 
 def is_quota_error(text: str) -> bool:
     return bool(QUOTA_ERROR_RE.search(text or ""))
+
+
+def extract_quota_reset_label(text: str) -> str:
+    match = QUOTA_RESET_RE.search(text or "")
+    if match:
+        return match.group(1).strip()
+    return "limite temporaire atteinte"
+
+
+class QuotaTracker:
+    """Tracks live quota/rate-limit events per model and persists them to disk."""
+
+    def __init__(self, state_path: Optional[Path] = None) -> None:
+        self._path = state_path
+        self._state: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path or not self._path.exists():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._state = data
+        except (OSError, json.JSONDecodeError):
+            self._state = {}
+
+    def _save(self) -> None:
+        if not self._path:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except OSError:
+            pass
+
+    def record_limit(self, model_id: str, raw_error: str) -> dict[str, Any]:
+        entry = {
+            "limited": True,
+            "reset_label": extract_quota_reset_label(raw_error),
+            "detail": (raw_error or "").strip()[:180],
+            "updated_at": time.time(),
+        }
+        self._state[model_id] = entry
+        self._save()
+        return entry
+
+    def record_ok(self, model_id: str) -> None:
+        if model_id in self._state and self._state[model_id].get("limited"):
+            self._state[model_id] = {
+                "limited": False,
+                "reset_label": None,
+                "detail": None,
+                "updated_at": time.time(),
+            }
+            self._save()
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        # Auto-expire stale limits older than 5.5 hours
+        now = time.time()
+        changed = False
+        for model_id, info in list(self._state.items()):
+            if info.get("limited") and (now - float(info.get("updated_at") or 0)) > 19800:
+                info["limited"] = False
+                info["reset_label"] = None
+                changed = True
+        if changed:
+            self._save()
+        return dict(self._state)
+
+
+def format_attachments_context(attachments: Optional[list[dict[str, Any]]]) -> str:
+    """Format uploaded attachment paths so agy/claude can inspect them via read_file/Read."""
+    if not attachments:
+        return ""
+    lines = [
+        "Pièces jointes fournies par l'utilisateur (utilise read_file / Read pour inspecter ces fichiers ou images) :"
+    ]
+    for att in attachments:
+        name = att.get("name") or "fichier"
+        path = att.get("path") or ""
+        mime = att.get("mime_type") or ""
+        if path:
+            lines.append(f"- {name} ({mime}) : {path}")
+    return "\n".join(lines) + "\n\n"
 
 
 def clamp_prompt(prompt: str, max_chars: int = MAX_CMD_PROMPT_CHARS) -> str:
@@ -668,9 +759,10 @@ class Orchestrator:
     concurrently (critical on 1 GB RAM VMs such as GCP e2-micro).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, quota_state_path: Optional[Path] = None) -> None:
         self._active_runs: dict[str, RunState] = {}
         self._execution_lock = asyncio.Lock()
+        self.quotas = QuotaTracker(quota_state_path)
 
     @property
     def is_busy(self) -> bool:
@@ -915,6 +1007,7 @@ class Orchestrator:
         history: list[dict[str, Any]],
         routing_mode: str = "auto",
         auto_escalate: bool = True,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield structured SSE events for a complete orchestrated turn."""
         state = RunState(run_id=run_id)
@@ -935,11 +1028,13 @@ class Orchestrator:
                 "message": "Exécution séquentielle : en attente de la fin du processus CLI en cours…",
             }
 
+        enriched_message = format_attachments_context(attachments) + user_message
+
         async with self._execution_lock:
             async for event in self._stream_orchestration_locked(
                 state=state,
                 run_id=run_id,
-                user_message=user_message,
+                user_message=enriched_message,
                 cwd_path=cwd_path,
                 history=history,
                 routing_mode=routing_mode,
@@ -1108,6 +1203,18 @@ class Orchestrator:
                     yield {"type": "cancelled", "message": "Orchestration interrompue."}
                     return
 
+                # Record live quota status for sidebar display
+                if exit_code == 0:
+                    self.quotas.record_ok(model_id)
+                elif is_quota_error(step_text or step_err or ""):
+                    q_entry = self.quotas.record_limit(model_id, step_text or step_err or "")
+                    yield {
+                        "type": "quota_update",
+                        "model": model_id,
+                        "quota": q_entry,
+                        "quotas": self.quotas.snapshot(),
+                    }
+
                 # Fallback 1: Claude Opus hit quota/rate-limit -> fall back to Gemini 4 Neon (--effort high)
                 if (
                     exit_code != 0
@@ -1273,6 +1380,7 @@ class Orchestrator:
                 "plan": plan,
                 "models_used": models_used,
                 "git": get_git_info(str(cwd_path)),
+                "quotas": self.quotas.snapshot(),
             }
         finally:
             self._active_runs.pop(run_id, None)
