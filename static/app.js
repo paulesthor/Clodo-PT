@@ -109,6 +109,9 @@
 
   function renderInline(text) {
     let out = escapeHtml(text);
+    // Render markdown links cleanly: http(s) as clickable links, file:// as crisp filename chips
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a class="inline-link" href="$2" target="_blank" rel="noopener">$1</a>');
+    out = out.replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/g, '<code title="$2">$1</code>');
     out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
