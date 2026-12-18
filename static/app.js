@@ -109,12 +109,19 @@
 
   function renderInline(text) {
     let out = escapeHtml(text);
-    // Render markdown links cleanly: http(s) as clickable links, file:// as crisp filename chips
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a class="inline-link" href="$2" target="_blank" rel="noopener">$1</a>');
-    out = out.replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/g, '<code title="$2">$1</code>');
+    // Clean markdown links: http(s) -> clickable link, file:// -> crisp filename badge (no raw URL)
+    out = out.replace(
+      /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+      '<a class="inline-link" href="$2" target="_blank" rel="noopener">$1</a>'
+    );
+    out = out.replace(
+      /\[([^\]]+)\]\((file:\/\/[^)\s]+)\)/g,
+      '<code title="$2">$1</code>'
+    );
     out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+    out = out.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
     return out;
   }
 
@@ -138,54 +145,60 @@
 
     const lines = withPlaceholders.split("\n");
     const html = [];
-    let inList = false;
+    let listTag = null;
+
+    function closeList() {
+      if (listTag) {
+        html.push(`</${listTag}>`);
+        listTag = null;
+      }
+    }
 
     for (const line of lines) {
       const trimmed = line.trim();
       if (trimmed.startsWith("\u0000CODEBLOCK_")) {
-        if (inList) { html.push("</ul>"); inList = false; }
+        closeList();
         html.push(trimmed);
         continue;
       }
       if (/^---+$/.test(trimmed)) {
-        if (inList) { html.push("</ul>"); inList = false; }
+        closeList();
         html.push("<hr />");
         continue;
       }
-      const h3 = trimmed.match(/^###\s+(.*)$/);
-      if (h3) {
-        if (inList) { html.push("</ul>"); inList = false; }
-        html.push(`<h3>${renderInline(h3[1])}</h3>`);
+      const heading = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      if (heading) {
+        closeList();
+        const level = Math.min(heading[1].length, 3);
+        html.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
         continue;
       }
-      const h2 = trimmed.match(/^##\s+(.*)$/);
-      if (h2) {
-        if (inList) { html.push("</ul>"); inList = false; }
-        html.push(`<h2>${renderInline(h2[1])}</h2>`);
+      const ul = trimmed.match(/^[-*•]\s+(.*)$/);
+      if (ul) {
+        if (listTag !== "ul") { closeList(); html.push("<ul>"); listTag = "ul"; }
+        html.push(`<li>${renderInline(ul[1])}</li>`);
         continue;
       }
-      const h1 = trimmed.match(/^#\s+(.*)$/);
-      if (h1) {
-        if (inList) { html.push("</ul>"); inList = false; }
-        html.push(`<h1>${renderInline(h1[1])}</h1>`);
+      const ol = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (ol) {
+        if (listTag !== "ol") { closeList(); html.push("<ol>"); listTag = "ol"; }
+        html.push(`<li>${renderInline(ol[1])}</li>`);
         continue;
       }
-      const li = trimmed.match(/^[-*]\s+(.*)$/);
-      if (li) {
-        if (!inList) { html.push("<ul>"); inList = true; }
-        html.push(`<li>${renderInline(li[1])}</li>`);
+      const bq = trimmed.match(/^>\s+(.*)$/);
+      if (bq) {
+        closeList();
+        html.push(`<blockquote>${renderInline(bq[1])}</blockquote>`);
         continue;
       }
-      if (inList && trimmed === "") {
-        html.push("</ul>");
-        inList = false;
+      if (trimmed === "") {
+        closeList();
         continue;
       }
-      if (trimmed !== "") {
-        html.push(`<p>${renderInline(line)}</p>`);
-      }
+      closeList();
+      html.push(`<p>${renderInline(line)}</p>`);
     }
-    if (inList) html.push("</ul>");
+    closeList();
 
     let joined = html.join("\n");
     codeBlocks.forEach((blockHtml, idx) => {
