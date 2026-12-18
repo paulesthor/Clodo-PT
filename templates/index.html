@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#141511" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Clodo PT — Orchestrateur CLI local</title>
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body data-default-cwd="{{ default_cwd }}">
+  <div class="app-shell">
+    <!-- Sidebar Rail -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" />
+              <path d="M8.5 9.5L11.5 12L8.5 14.5" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M13 14.5H16" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Clodo PT</span>
+            <span class="brand-sub">agy · claude</span>
+          </div>
+        </div>
+        <button class="btn-new-chat" id="btnNewChat" title="Nouvelle conversation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+          <span>Nouveau</span>
+        </button>
+      </div>
+
+      <!-- Workspace / CWD selector -->
+      <section class="sidebar-section cwd-section">
+        <div class="section-label">
+          <span>Répertoire <code>cwd</code></span>
+          <button class="icon-btn" id="btnBrowseCwd" title="Parcourir les dossiers">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+            </svg>
+          </button>
+        </div>
+        <div class="cwd-input-row">
+          <input
+            type="text"
+            id="cwdInput"
+            class="cwd-input"
+            value="{{ default_cwd }}"
+            placeholder="C:\chemin\vers\projet"
+            spellcheck="false"
+          />
+          <button class="btn-apply-cwd" id="btnApplyCwd" title="Appliquer ce dossier">OK</button>
+        </div>
+        <div class="git-bar" id="gitBar">
+          <span class="git-pill" id="gitPill">Git : vérification…</span>
+          <button class="link-btn hidden" id="btnGitDiff" title="Voir git diff">Diff ↗</button>
+        </div>
+      </section>
+
+      <!-- Conversation history -->
+      <section class="sidebar-section history-section">
+        <div class="section-label">
+          <span>Sessions</span>
+          <span class="count-pill" id="convCount">0</span>
+        </div>
+        <div class="history-list" id="historyList">
+          <div class="history-empty">Aucune session enregistrée</div>
+        </div>
+      </section>
+
+      <!-- CLI Status Footer -->
+      <section class="sidebar-footer">
+        <div class="section-label">
+          <span>Binaires CLI</span>
+          <button class="icon-btn" id="btnRefreshStatus" title="Actualiser le statut des CLI">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+          </button>
+        </div>
+        <div class="cli-cards">
+          <div class="cli-card" id="cliAgyCard">
+            <div class="cli-card-top">
+              <span class="status-dot pending" id="cliAgyDot"></span>
+              <span class="cli-name"><code>agy</code></span>
+              <span class="cli-plan-tag">Google AI Pro</span>
+            </div>
+            <div class="cli-detail" id="cliAgyDetail">Vérification…</div>
+          </div>
+          <div class="cli-card" id="cliClaudeCard">
+            <div class="cli-card-top">
+              <span class="status-dot pending" id="cliClaudeDot"></span>
+              <span class="cli-name"><code>claude</code></span>
+              <span class="cli-plan-tag">Claude Pro</span>
+            </div>
+            <div class="cli-detail" id="cliClaudeDetail">Vérification…</div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Chat Area -->
+    <main class="chat-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="btnToggleSidebar" title="Afficher le menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+          <div class="topbar-title-group">
+            <h1 class="chat-title" id="chatTitle">Nouvelle session</h1>
+            <span class="cwd-chip" id="topbarCwd" title="{{ default_cwd }}">{{ default_cwd }}</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="active-model-wrap" id="activeModelWrap">
+            <span class="model-badge badge-neon" id="activeModelBadge">
+              <span class="badge-dot"></span>
+              <span id="activeModelLabel">Gemini 4 Neon</span>
+            </span>
+          </div>
+          <select id="routingModeSelect" class="routing-select" title="Mode de routage">
+            <option value="auto" selected>Routage : Auto (Neon)</option>
+            <option value="neon">Forcer : Gemini 4 Neon</option>
+            <option value="hydrogen">Forcer : Gemini 4 Hydrogen</option>
+            <option value="opus">Forcer : Claude Opus 5.5</option>
+          </select>
+        </div>
+      </header>
+
+      <!-- Messages Container -->
+      <section class="messages-viewport" id="messagesViewport">
+        <div class="messages-inner" id="messagesList">
+          <!-- Editorial Welcome State -->
+          <div class="welcome-screen" id="welcomeScreen">
+            <div class="welcome-eyebrow">
+              <span class="eyebrow-rule"></span>
+              <span>ORCHESTRATION LOCALE · SANS FACTURATION API</span>
+            </div>
+            <h2 class="welcome-title">Prêt à travailler dans ce dépôt.</h2>
+            <p class="welcome-desc">
+              Les commandes <code>agy</code> et <code>claude</code> s'exécutent dans le même
+              répertoire <code>cwd</code>, routées automatiquement selon la complexité de chaque étape.
+            </p>
+
+            <div class="routing-ledger">
+              <div class="ledger-row">
+                <span class="ledger-index">01</span>
+                <div class="ledger-model">
+                  <span class="model-badge badge-neon"><span class="badge-dot"></span>Gemini 4 Neon</span>
+                  <span class="tier-tag">normal</span>
+                </div>
+                <p class="ledger-desc">Planification JSON, code principal, intégration front/back et vérification.</p>
+              </div>
+              <div class="ledger-row">
+                <span class="ledger-index">02</span>
+                <div class="ledger-model">
+                  <span class="model-badge badge-opus"><span class="badge-dot"></span>Claude Opus 5.5</span>
+                  <span class="tier-tag">complex</span>
+                </div>
+                <p class="ledger-desc">Escalade ciblée : algorithmes délicats, bugs persistants, refactorings critiques.</p>
+              </div>
+              <div class="ledger-row">
+                <span class="ledger-index">03</span>
+                <div class="ledger-model">
+                  <span class="model-badge badge-hydrogen"><span class="badge-dot"></span>Gemini 4 Hydrogen</span>
+                  <span class="tier-tag">simple</span>
+                </div>
+                <p class="ledger-desc">Retouches légères : ajustements CSS, textes, renommages ou résumés rapides.</p>
+              </div>
+            </div>
+
+            <div class="starter-section">
+              <div class="starter-heading">Suggestions</div>
+              <div class="starter-prompts">
+                <button class="starter-chip" data-prompt="Analyse la structure de ce projet et résume son architecture.">
+                  <span>Analyser la structure et l'architecture du dépôt</span>
+                  <span class="starter-arrow">↗</span>
+                </button>
+                <button class="starter-chip" data-prompt="Ajoute des tests unitaires pour les modules principaux et exécute-les.">
+                  <span>Ajouter des tests unitaires et les exécuter</span>
+                  <span class="starter-arrow">↗</span>
+                </button>
+                <button class="starter-chip" data-prompt="Identifie les bugs potentiels ou améliorations critiques dans le code actuel.">
+                  <span>Auditer le code et repérer les points fragiles</span>
+                  <span class="starter-arrow">↗</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Composer -->
+      <footer class="composer-area">
+        <div class="composer-box">
+          <textarea
+            id="promptInput"
+            rows="1"
+            placeholder="Décris la tâche à exécuter dans ce dépôt…"
+          ></textarea>
+          <div class="composer-toolbar">
+            <label class="toggle-escalate" title="Escalader automatiquement vers Claude Opus 5.5 si une étape Neon échoue">
+              <input type="checkbox" id="autoEscalateToggle" checked />
+              <span>Escalade auto → Opus 5.5</span>
+            </label>
+            <div class="composer-actions">
+              <span class="kbd-hint">↵ Envoyer · ⇧↵ Ligne</span>
+              <button class="btn-stop hidden" id="btnStop" title="Arrêter le sous-processus en cours">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="6" width="12" height="12" rx="1.5" />
+                </svg>
+                <span>Arrêter</span>
+              </button>
+              <button class="btn-send" id="btnSend" title="Envoyer">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M12 19V5M5 12l7-7 7 7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="composer-hint">
+          Sous-processus sans <code>shell=True</code> · <code>agy --mode=accept-edits</code> · Annulation possible via <code>git checkout</code>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Folder Browser Modal -->
+  <div class="modal-backdrop hidden" id="browseModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Sélectionner un répertoire <code>cwd</code></h3>
+        <button class="icon-btn" id="btnCloseBrowse">✕</button>
+      </div>
+      <div class="modal-path-bar">
+        <button class="btn-secondary" id="btnBrowseUp">↑ Parent</button>
+        <code class="modal-current-path" id="browseCurrentPath"></code>
+      </div>
+      <div class="browse-list" id="browseList"></div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btnCancelBrowse">Annuler</button>
+        <button class="btn-primary" id="btnSelectBrowse">Utiliser ce dossier</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Git Diff Modal -->
+  <div class="modal-backdrop hidden" id="diffModal">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>Git Diff — <code id="diffCwdLabel"></code></h3>
+        <button class="icon-btn" id="btnCloseDiff">✕</button>
+      </div>
+      <pre class="diff-viewer" id="diffViewer">Chargement…</pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

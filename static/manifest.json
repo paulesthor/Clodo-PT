@@ -1,0 +1,17 @@
+{
+  "name": "Clodo PT",
+  "short_name": "Clodo PT",
+  "description": "Orchestrateur CLI local (agy + claude) sur serveur privé",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#141511",
+  "theme_color": "#141511",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
